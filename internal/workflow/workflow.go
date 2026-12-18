@@ -175,7 +175,22 @@ func IssueResolutionWorkflow(ctx workflow.Context, in WorkflowInput) (*WorkflowR
 			return nil, err
 		}
 
-		decision, timedOut := waitForApprovalDecision(ctx, sigCh, approvalTimeout, logger)
+		decision, timedOut, waitErr := waitForApprovalDecision(ctx, sigCh, approvalTimeout, logger)
+		if waitErr != nil {
+			state.Status = trace.StatusCancelled
+			// Detach from the cancelled workflow context so SQLite still records
+			// CANCELLED before we propagate the cancellation error to Temporal.
+			discCtx, cancelDisc := workflow.NewDisconnectedContext(activityCtx)
+			_ = workflow.ExecuteActivity(discCtx, (*Activities).RecordDecisionAndStatusActivity, RecordDecisionInput{
+				WorkflowID:    wfID,
+				Decision:      ApprovalDecision{Action: ActionCancel, Feedback: "workflow externally cancelled"},
+				Status:        trace.StatusCancelled,
+				RevisionRound: revisionRound,
+				Note:          "workflow externally cancelled",
+			}).Get(discCtx, nil)
+			cancelDisc()
+			return nil, waitErr
+		}
 
 		if timedOut {
 			state.Status = trace.StatusTimedOut
@@ -288,22 +303,35 @@ func IssueResolutionWorkflow(ctx workflow.Context, in WorkflowInput) (*WorkflowR
 	return buildResult(trace.StatusCompleted, writeOut.CommentPosted, writeOut.AppliedLabels), nil
 }
 
-// waitForApprovalDecision blocks on sigCh or a single cancellable durable timer.
-// Unknown signal actions are logged and ignored without resetting the deadline.
+// waitForApprovalDecision blocks on sigCh, a single cancellable durable timer,
+// or external workflow cancellation (ctx.Done). Unknown signal actions are
+// logged and ignored without resetting the deadline.
 func waitForApprovalDecision(
 	ctx workflow.Context,
 	sigCh workflow.ReceiveChannel,
 	timeout time.Duration,
 	logger interface{ Warn(msg string, keyvals ...any) },
-) (decision ApprovalDecision, timedOut bool) {
+) (decision ApprovalDecision, timedOut bool, err error) {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ApprovalDecision{}, false, ctxErr
+	}
+
 	timerCtx, cancelTimer := workflow.WithCancel(ctx)
 	defer cancelTimer()
 
 	timerFuture := workflow.NewTimer(timerCtx, timeout)
 	decided := false
+	var cancelErr error
 
-	for !decided && !timedOut {
+	for !decided && !timedOut && cancelErr == nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ApprovalDecision{}, false, ctxErr
+		}
 		sel := workflow.NewSelector(ctx)
+		sel.AddReceive(ctx.Done(), func(workflow.ReceiveChannel, bool) {
+			cancelErr = ctx.Err()
+			cancelTimer()
+		})
 		sel.AddReceive(sigCh, func(c workflow.ReceiveChannel, _ bool) {
 			var incoming ApprovalDecision
 			c.Receive(ctx, &incoming)
@@ -318,13 +346,19 @@ func waitForApprovalDecision(
 			}
 		})
 		sel.AddFuture(timerFuture, func(f workflow.Future) {
-			if f.Get(timerCtx, nil) == nil {
-				timedOut = true
+			if fErr := f.Get(timerCtx, nil); fErr != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					cancelErr = ctxErr
+				} else {
+					cancelErr = fErr
+				}
+				return
 			}
+			timedOut = true
 		})
 		sel.Select(ctx)
 	}
-	return decision, timedOut
+	return decision, timedOut, cancelErr
 }
 
 func cloneProposal(p agent.TriageProposal) agent.TriageProposal {

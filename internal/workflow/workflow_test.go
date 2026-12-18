@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 
 	"github.com/airlock-dev/airlock/internal/agent"
@@ -645,5 +646,63 @@ func TestWorkflow_MaxRevisionRoundsExhaustedClosesWithoutWrites(t *testing.T) {
 	}
 	if got := h.countConsumedNonces(t); got != 0 {
 		t.Fatalf("consumed nonces = %d, want 0", got)
+	}
+}
+
+func TestWorkflow_ExternalCancelWorkflowTerminatesCleanlyWithZeroWrites(t *testing.T) {
+	h := newWorkflowTestHarness(t)
+	acts := h.activities(llm.NewRuleBasedDemoMock())
+
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	env.RegisterWorkflow(IssueResolutionWorkflow)
+	env.RegisterActivity(acts)
+
+	var (
+		wfID       string
+		awaitingAt bool
+	)
+	env.RegisterDelayedCallback(func() {
+		snap := queryState(t, env)
+		wfID = snap.WorkflowID
+		awaitingAt = snap.Status == trace.StatusAwaitingApproval
+		env.CancelWorkflow()
+	}, 2*time.Second)
+
+	env.ExecuteWorkflow(IssueResolutionWorkflow, WorkflowInput{
+		Repo:        github.DemoRepoName,
+		IssueNumber: 1,
+	})
+
+	if !env.IsWorkflowCompleted() {
+		t.Fatalf("expected workflow to complete cleanly after external cancellation")
+	}
+	if !awaitingAt {
+		t.Fatalf("expected workflow to be AWAITING_APPROVAL at 2s before CancelWorkflow")
+	}
+	err := env.GetWorkflowError()
+	if !temporal.IsCanceledError(err) {
+		t.Fatalf("expected CanceledError from CancelWorkflow, got: %v", err)
+	}
+
+	comments, err := h.provider.ListIssueComments(context.Background(), github.DemoRepoName, 1)
+	if err != nil {
+		t.Fatalf("ListIssueComments: %v", err)
+	}
+	iss, err := h.provider.GetIssue(context.Background(), github.DemoRepoName, 1)
+	if err != nil {
+		t.Fatalf("GetIssue: %v", err)
+	}
+	if len(comments) != 0 || len(iss.Labels) != 0 || h.countConsumedNonces(t) != 0 {
+		t.Fatalf("expected zero external writes on CancelWorkflow: comments=%d labels=%d nonces=%d",
+			len(comments), len(iss.Labels), h.countConsumedNonces(t))
+	}
+
+	run, err := h.trace.GetRun(context.Background(), wfID)
+	if err != nil {
+		t.Fatalf("trace.GetRun(%q): %v", wfID, err)
+	}
+	if run.Status != trace.StatusCancelled {
+		t.Fatalf("persisted status = %q, want CANCELLED", run.Status)
 	}
 }
