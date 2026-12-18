@@ -1,0 +1,348 @@
+package workflow
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/workflow"
+
+	"github.com/airlock-dev/airlock/internal/agent"
+	"github.com/airlock-dev/airlock/internal/trace"
+)
+
+// IssueResolutionWorkflow orchestrates Airlock's durable issue triage pipeline.
+//
+// Determinism contract:
+//   - Everything in this file must remain strictly deterministic for Temporal
+//     event-sourcing replay. Never call time.Now(), os.Getenv(), math/rand,
+//     HTTP clients, or SQLite directly here; delegate all I/O and capability
+//     token minting/verification to Activities methods.
+//
+// Zero-compute HITL airlock:
+//   - At Stage 4, the workflow blocks on a Temporal Signal channel paired with
+//     a cancellable durable timer (72h default). While awaiting human review,
+//     it consumes zero worker goroutines, zero LLM tokens, and zero polling
+//     loops, yet survives worker restarts seamlessly.
+func IssueResolutionWorkflow(ctx workflow.Context, in WorkflowInput) (*WorkflowResult, error) {
+	if strings.TrimSpace(in.Repo) == "" {
+		return nil, fmt.Errorf("workflow: repo must not be empty")
+	}
+	if in.IssueNumber <= 0 {
+		return nil, fmt.Errorf("workflow: issue_number must be positive, got %d", in.IssueNumber)
+	}
+
+	approvalTimeout := in.ApprovalTimeout
+	if approvalTimeout <= 0 {
+		approvalTimeout = DefaultApprovalTimeout
+	}
+	maxRevisionRounds := in.MaxRevisionRounds
+	if maxRevisionRounds <= 0 {
+		maxRevisionRounds = DefaultMaxRevisionRounds
+	}
+
+	wfID := workflow.GetInfo(ctx).WorkflowExecution.ID
+	logger := workflow.GetLogger(ctx)
+
+	state := WorkflowStateSnapshot{
+		WorkflowID:  wfID,
+		Repo:        in.Repo,
+		IssueNumber: in.IssueNumber,
+		Status:      trace.StatusInvestigating,
+	}
+
+	// Register the live query handler before executing any activity so UI, CLI,
+	// and tests can inspect state immediately at any point in the lifecycle.
+	if err := workflow.SetQueryHandler(ctx, QueryWorkflowState, func() (WorkflowStateSnapshot, error) {
+		return cloneStateSnapshot(state), nil
+	}); err != nil {
+		return nil, fmt.Errorf("workflow: register query handler: %w", err)
+	}
+
+	activityCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		StartToCloseTimeout: 3 * time.Minute,
+		RetryPolicy: &temporal.RetryPolicy{
+			MaximumAttempts: 3,
+		},
+	})
+	// Stage 5 performs external side effects with fresh single-use nonces per
+	// call, so disabling automatic activity retries prevents duplicate comments
+	// if one write succeeds before a subsequent call fails transiently.
+	writeActivityCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		StartToCloseTimeout: 3 * time.Minute,
+		RetryPolicy: &temporal.RetryPolicy{
+			MaximumAttempts: 1,
+		},
+	})
+
+	markFailed := func(err error) {
+		state.Status = trace.StatusFailed
+		discCtx, cancel := workflow.NewDisconnectedContext(activityCtx)
+		defer cancel()
+		_ = workflow.ExecuteActivity(discCtx, (*Activities).UpdateStatusActivity, UpdateStatusInput{
+			WorkflowID: wfID,
+			Status:     trace.StatusFailed,
+			ErrorText:  err.Error(),
+		}).Get(discCtx, nil)
+	}
+
+	// Stage 1: Fetch context, persist initial workflow_runs row, and index Hybrid RAG.
+	var prep PrepareContextOutput
+	if err := workflow.ExecuteActivity(activityCtx, (*Activities).PrepareContextActivity, PrepareContextInput{
+		WorkflowID:  wfID,
+		Repo:        in.Repo,
+		IssueNumber: in.IssueNumber,
+	}).Get(activityCtx, &prep); err != nil {
+		markFailed(err)
+		return nil, err
+	}
+
+	var (
+		revisionRound         int
+		priorSummary          string
+		reviewerFeedback      string
+		latestProposal        agent.TriageProposal
+		needsManualTriage     bool
+		totalSteps            int
+		totalPromptTokens     int
+		totalCompletionTokens int
+		totalTokens           int
+		totalSchemaRepairs    int
+		approvedDecision      ApprovalDecision
+		sigCh                 = workflow.GetSignalChannel(ctx, SignalApprovalDecision)
+	)
+
+	buildResult := func(status trace.RunStatus, commentPosted bool, appliedLabels []string) *WorkflowResult {
+		return &WorkflowResult{
+			WorkflowID:           wfID,
+			FinalStatus:          string(status),
+			Proposal:             cloneProposal(latestProposal),
+			NeedsManualTriage:    needsManualTriage,
+			CommentPosted:        commentPosted,
+			AppliedLabels:        append([]string(nil), appliedLabels...),
+			RevisionRounds:       revisionRound,
+			StepsUsed:            totalSteps,
+			PromptTokens:         totalPromptTokens,
+			CompletionTokens:     totalCompletionTokens,
+			TotalTokens:          totalTokens,
+			SchemaRepairs:        totalSchemaRepairs,
+			SchemaFirstPassValid: !needsManualTriage && totalSchemaRepairs == 0,
+		}
+	}
+
+	for {
+		// Stage 2: Read-Tier investigation loop (no write tools registered).
+		var invRes agent.InvestigationResult
+		if err := workflow.ExecuteActivity(activityCtx, (*Activities).RunInvestigationActivity, RunInvestigationInput{
+			WorkflowID:       wfID,
+			Repo:             prep.Repo,
+			RepoPath:         prep.RepoPath,
+			Issue:            prep.Issue,
+			Comments:         prep.Comments,
+			AllowedLabels:    prep.AllowedLabels,
+			RevisionRound:    revisionRound,
+			PriorSummary:     priorSummary,
+			ReviewerFeedback: reviewerFeedback,
+			PriorTotalTokens: totalTokens,
+		}).Get(activityCtx, &invRes); err != nil {
+			markFailed(err)
+			return nil, err
+		}
+
+		latestProposal = cloneProposal(invRes.Proposal)
+		needsManualTriage = invRes.NeedsManualTriage
+		totalSteps += invRes.StepsUsed
+		totalPromptTokens += invRes.PromptTokens
+		totalCompletionTokens += invRes.CompletionTokens
+		totalTokens += invRes.TotalTokens
+		totalSchemaRepairs += invRes.SchemaRepairs
+
+		proposalCopy := cloneProposal(latestProposal)
+		state.Proposal = &proposalCopy
+		state.NeedsManualTriage = needsManualTriage
+		state.RevisionRound = revisionRound
+		state.Status = trace.StatusAwaitingApproval
+
+		// Stage 4: Transition to AWAITING_APPROVAL and block on signal or durable timer.
+		if err := workflow.ExecuteActivity(activityCtx, (*Activities).RecordHITLGateActivity, RecordHITLGateInput{
+			WorkflowID:        wfID,
+			RevisionRound:     revisionRound,
+			Proposal:          latestProposal,
+			NeedsManualTriage: needsManualTriage,
+		}).Get(activityCtx, nil); err != nil {
+			markFailed(err)
+			return nil, err
+		}
+
+		decision, timedOut := waitForApprovalDecision(ctx, sigCh, approvalTimeout, logger)
+
+		if timedOut {
+			state.Status = trace.StatusTimedOut
+			if err := workflow.ExecuteActivity(activityCtx, (*Activities).RecordDecisionAndStatusActivity, RecordDecisionInput{
+				WorkflowID:    wfID,
+				Decision:      ApprovalDecision{},
+				Status:        trace.StatusTimedOut,
+				RevisionRound: revisionRound,
+				Note:          "approval gate timed out",
+			}).Get(activityCtx, nil); err != nil {
+				markFailed(err)
+				return nil, err
+			}
+			return buildResult(trace.StatusTimedOut, false, nil), nil
+		}
+
+		switch decision.Action {
+		case ActionApprove:
+			approvedDecision = decision
+			// Keep status AWAITING_APPROVAL until Stage 5 confirms writes succeeded.
+			if err := workflow.ExecuteActivity(activityCtx, (*Activities).RecordDecisionAndStatusActivity, RecordDecisionInput{
+				WorkflowID:    wfID,
+				Decision:      decision,
+				Status:        trace.StatusAwaitingApproval,
+				RevisionRound: revisionRound,
+				Note:          "approved for Write-Tier execution",
+			}).Get(activityCtx, nil); err != nil {
+				markFailed(err)
+				return nil, err
+			}
+
+		case ActionRejectWithFeedback:
+			state.LastFeedback = decision.Feedback
+			if revisionRound >= maxRevisionRounds {
+				state.Status = trace.StatusCancelled
+				if err := workflow.ExecuteActivity(activityCtx, (*Activities).RecordDecisionAndStatusActivity, RecordDecisionInput{
+					WorkflowID:    wfID,
+					Decision:      decision,
+					Status:        trace.StatusCancelled,
+					RevisionRound: revisionRound,
+					Note:          fmt.Sprintf("max revision rounds (%d) exceeded", maxRevisionRounds),
+				}).Get(activityCtx, nil); err != nil {
+					markFailed(err)
+					return nil, err
+				}
+				return buildResult(trace.StatusCancelled, false, nil), nil
+			}
+
+			if err := workflow.ExecuteActivity(activityCtx, (*Activities).RecordDecisionAndStatusActivity, RecordDecisionInput{
+				WorkflowID:    wfID,
+				Decision:      decision,
+				Status:        trace.StatusInvestigating,
+				RevisionRound: revisionRound,
+				Note:          "revision requested by reviewer",
+			}).Get(activityCtx, nil); err != nil {
+				markFailed(err)
+				return nil, err
+			}
+
+			priorSummary = latestProposal.Summary
+			reviewerFeedback = decision.Feedback
+			revisionRound++
+			state.RevisionRound = revisionRound
+			state.Status = trace.StatusInvestigating
+			continue
+
+		case ActionCancel:
+			state.Status = trace.StatusCancelled
+			if err := workflow.ExecuteActivity(activityCtx, (*Activities).RecordDecisionAndStatusActivity, RecordDecisionInput{
+				WorkflowID:    wfID,
+				Decision:      decision,
+				Status:        trace.StatusCancelled,
+				RevisionRound: revisionRound,
+				Note:          "cancelled by reviewer",
+			}).Get(activityCtx, nil); err != nil {
+				markFailed(err)
+				return nil, err
+			}
+			return buildResult(trace.StatusCancelled, false, nil), nil
+		}
+
+		// Reached only when decision.Action == ActionApprove.
+		break
+	}
+
+	// Stage 5: Execute human-approved payload through the Write-Tier MCP airlock.
+	commentBody := latestProposal.DraftComment
+	if approvedDecision.OverrideComment != "" {
+		commentBody = approvedDecision.OverrideComment
+	}
+	labels := latestProposal.SuggestedLabels
+	if approvedDecision.OverrideLabels != nil {
+		// Allow an explicit empty non-nil slice to skip applying any labels.
+		labels = approvedDecision.OverrideLabels
+	}
+
+	var writeOut ExecuteApprovedWritesOutput
+	if err := workflow.ExecuteActivity(writeActivityCtx, (*Activities).ExecuteApprovedWritesActivity, ExecuteApprovedWritesInput{
+		WorkflowID:  wfID,
+		Repo:        prep.Repo,
+		IssueNumber: in.IssueNumber,
+		CommentBody: commentBody,
+		Labels:      labels,
+	}).Get(writeActivityCtx, &writeOut); err != nil {
+		markFailed(err)
+		return nil, err
+	}
+
+	state.Status = trace.StatusCompleted
+	return buildResult(trace.StatusCompleted, writeOut.CommentPosted, writeOut.AppliedLabels), nil
+}
+
+// waitForApprovalDecision blocks on sigCh or a single cancellable durable timer.
+// Unknown signal actions are logged and ignored without resetting the deadline.
+func waitForApprovalDecision(
+	ctx workflow.Context,
+	sigCh workflow.ReceiveChannel,
+	timeout time.Duration,
+	logger interface{ Warn(msg string, keyvals ...any) },
+) (decision ApprovalDecision, timedOut bool) {
+	timerCtx, cancelTimer := workflow.WithCancel(ctx)
+	defer cancelTimer()
+
+	timerFuture := workflow.NewTimer(timerCtx, timeout)
+	decided := false
+
+	for !decided && !timedOut {
+		sel := workflow.NewSelector(ctx)
+		sel.AddReceive(sigCh, func(c workflow.ReceiveChannel, _ bool) {
+			var incoming ApprovalDecision
+			c.Receive(ctx, &incoming)
+			incoming.Action = strings.TrimSpace(incoming.Action)
+			switch incoming.Action {
+			case ActionApprove, ActionRejectWithFeedback, ActionCancel:
+				decision = incoming
+				decided = true
+				cancelTimer()
+			default:
+				logger.Warn("ignoring unknown approval decision action", "action", incoming.Action)
+			}
+		})
+		sel.AddFuture(timerFuture, func(f workflow.Future) {
+			if f.Get(timerCtx, nil) == nil {
+				timedOut = true
+			}
+		})
+		sel.Select(ctx)
+	}
+	return decision, timedOut
+}
+
+func cloneProposal(p agent.TriageProposal) agent.TriageProposal {
+	cp := p
+	if p.Citations != nil {
+		cp.Citations = append([]string(nil), p.Citations...)
+	}
+	if p.SuggestedLabels != nil {
+		cp.SuggestedLabels = append([]string(nil), p.SuggestedLabels...)
+	}
+	return cp
+}
+
+func cloneStateSnapshot(s WorkflowStateSnapshot) WorkflowStateSnapshot {
+	cp := s
+	if s.Proposal != nil {
+		p := cloneProposal(*s.Proposal)
+		cp.Proposal = &p
+	}
+	return cp
+}

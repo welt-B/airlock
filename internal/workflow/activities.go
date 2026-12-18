@@ -1,0 +1,463 @@
+package workflow
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/airlock-dev/airlock/internal/agent"
+	"github.com/airlock-dev/airlock/internal/mcp"
+	"github.com/airlock-dev/airlock/internal/trace"
+)
+
+// Activities encapsulates all non-deterministic I/O performed outside
+// IssueResolutionWorkflow: provider fetches, Hybrid RAG indexing, Read-Tier
+// investigation, SQLite trace updates, HMAC token minting, and Write-Tier MCP
+// execution.
+type Activities struct {
+	deps ActivityDeps
+}
+
+// NewActivities constructs an Activities bundle with safe defaults for optional
+// settings such as WriteTokenTTL.
+func NewActivities(deps ActivityDeps) *Activities {
+	if deps.WriteTokenTTL <= 0 {
+		deps.WriteTokenTTL = defaultWriteTokenTTL
+	}
+	return &Activities{deps: deps}
+}
+
+// PrepareContextActivity implements Stage 1: fetches the issue, comments,
+// closed issues, and allowed repository labels; resolves the local checkout;
+// records the initial workflow_runs row once via UpsertRun; and incrementally
+// indexes the Hybrid RAG store.
+func (a *Activities) PrepareContextActivity(ctx context.Context, in PrepareContextInput) (*PrepareContextOutput, error) {
+	if a == nil || a.deps.Provider == nil {
+		return nil, fmt.Errorf("workflow: github provider is not configured")
+	}
+	if a.deps.RAG == nil {
+		return nil, fmt.Errorf("workflow: rag engine is not configured")
+	}
+	if strings.TrimSpace(in.WorkflowID) == "" {
+		return nil, fmt.Errorf("workflow: workflow_id must not be empty")
+	}
+	if strings.TrimSpace(in.Repo) == "" || in.IssueNumber <= 0 {
+		return nil, fmt.Errorf("workflow: invalid repo %q or issue_number %d", in.Repo, in.IssueNumber)
+	}
+
+	issue, err := a.deps.Provider.GetIssue(ctx, in.Repo, in.IssueNumber)
+	if err != nil {
+		return nil, fmt.Errorf("prepare context: get issue %s#%d: %w", in.Repo, in.IssueNumber, err)
+	}
+
+	// UpsertRun is called solely in Stage 1 so later stages using SaveProposal,
+	// SaveDecision, and UpdateRunStatus never risk wiping previously stored fields.
+	if a.deps.Trace != nil {
+		if err := a.deps.Trace.UpsertRun(ctx, trace.RunRecord{
+			WorkflowID:  in.WorkflowID,
+			Repo:        in.Repo,
+			IssueNumber: in.IssueNumber,
+			IssueTitle:  issue.Title,
+			Status:      trace.StatusInvestigating,
+		}); err != nil {
+			return nil, fmt.Errorf("prepare context: upsert run: %w", err)
+		}
+	}
+
+	comments, err := a.deps.Provider.ListIssueComments(ctx, in.Repo, in.IssueNumber)
+	if err != nil {
+		return nil, fmt.Errorf("prepare context: list comments %s#%d: %w", in.Repo, in.IssueNumber, err)
+	}
+	closedIssues, err := a.deps.Provider.ListClosedIssues(ctx, in.Repo, 0)
+	if err != nil {
+		return nil, fmt.Errorf("prepare context: list closed issues %s: %w", in.Repo, err)
+	}
+	allowedLabels, err := a.deps.Provider.ListRepoLabels(ctx, in.Repo)
+	if err != nil {
+		return nil, fmt.Errorf("prepare context: list labels %s: %w", in.Repo, err)
+	}
+	repoPath, err := a.deps.Provider.ResolveRepoPath(ctx, in.Repo)
+	if err != nil {
+		return nil, fmt.Errorf("prepare context: resolve repo path %s: %w", in.Repo, err)
+	}
+	indexed, err := a.deps.RAG.IndexRepo(ctx, in.Repo, repoPath, closedIssues)
+	if err != nil {
+		return nil, fmt.Errorf("prepare context: index repo %s: %w", in.Repo, err)
+	}
+
+	if a.deps.Trace != nil {
+		stepIdx := nextTraceStepIndex(ctx, a.deps.Trace, in.WorkflowID)
+		if err := a.deps.Trace.RecordEvent(ctx, trace.Event{
+			WorkflowID: in.WorkflowID,
+			StepIndex:  stepIdx,
+			Stage:      "prepare",
+			EventType:  "context_prepared",
+			InputJSON: mustJSON(map[string]any{
+				"repo":         in.Repo,
+				"issue_number": in.IssueNumber,
+			}),
+			OutputJSON: mustJSON(map[string]any{
+				"repo_path":       repoPath,
+				"comment_count":   len(comments),
+				"closed_issues":   len(closedIssues),
+				"allowed_labels":  allowedLabels,
+				"indexed_chunks":  indexed,
+			}),
+		}); err != nil {
+			return nil, fmt.Errorf("prepare context: record event: %w", err)
+		}
+	}
+
+	issueCopy := *issue
+	issueCopy.Comments = nil // Comments are carried once in PrepareContextOutput.Comments.
+	return &PrepareContextOutput{
+		Repo:          in.Repo,
+		RepoPath:      repoPath,
+		Issue:         issueCopy,
+		Comments:      comments,
+		AllowedLabels: allowedLabels,
+		IndexedChunks: indexed,
+	}, nil
+}
+
+// RunInvestigationActivity implements Stage 2: connects in-memory strictly to
+// the Read-Tier MCP server (zero write tools registered), runs the bounded
+// Investigator loop, and persists the resulting TriageProposal snapshot.
+func (a *Activities) RunInvestigationActivity(ctx context.Context, in RunInvestigationInput) (*agent.InvestigationResult, error) {
+	if a == nil || a.deps.Investigator == nil {
+		return nil, fmt.Errorf("workflow: investigator is not configured")
+	}
+	if a.deps.RAG == nil {
+		return nil, fmt.Errorf("workflow: rag engine is not configured")
+	}
+
+	readSrv := mcp.NewReadServer(in.Repo, in.RepoPath, a.deps.RAG)
+	readSession, err := mcp.ConnectInMemory(ctx, readSrv)
+	if err != nil {
+		return nil, fmt.Errorf("investigate: connect read MCP: %w", err)
+	}
+	defer func() { _ = readSession.Close() }()
+
+	res, err := a.deps.Investigator.Run(ctx, readSession, agent.InvestigationInput{
+		WorkflowID:       in.WorkflowID,
+		Repo:             in.Repo,
+		RepoPath:         in.RepoPath,
+		Issue:            in.Issue,
+		Comments:         in.Comments,
+		AllowedLabels:    in.AllowedLabels,
+		RevisionRound:    in.RevisionRound,
+		PriorSummary:     in.PriorSummary,
+		ReviewerFeedback: in.ReviewerFeedback,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("investigate: %w", err)
+	}
+
+	if a.deps.Trace != nil {
+		proposalJSON := mustJSON(res.Proposal)
+		if err := a.deps.Trace.SaveProposal(
+			ctx,
+			in.WorkflowID,
+			proposalJSON,
+			in.RevisionRound,
+			in.PriorTotalTokens+res.TotalTokens,
+		); err != nil {
+			return nil, fmt.Errorf("investigate: save proposal: %w", err)
+		}
+	}
+	return res, nil
+}
+
+// RecordHITLGateActivity marks the run as AWAITING_APPROVAL and logs a
+// hitl_gate event immediately before the workflow blocks on the signal gate.
+func (a *Activities) RecordHITLGateActivity(ctx context.Context, in RecordHITLGateInput) error {
+	if a == nil || a.deps.Trace == nil {
+		return nil
+	}
+	if err := a.deps.Trace.UpdateRunStatus(ctx, in.WorkflowID, trace.StatusAwaitingApproval, ""); err != nil {
+		return fmt.Errorf("hitl gate: update status: %w", err)
+	}
+	stepIdx := nextTraceStepIndex(ctx, a.deps.Trace, in.WorkflowID)
+	if err := a.deps.Trace.RecordEvent(ctx, trace.Event{
+		WorkflowID: in.WorkflowID,
+		StepIndex:  stepIdx,
+		Stage:      "hitl_gate",
+		EventType:  "hitl_gate",
+		InputJSON: mustJSON(map[string]any{
+			"revision_round": in.RevisionRound,
+		}),
+		OutputJSON: mustJSON(map[string]any{
+			"category":            in.Proposal.Category,
+			"suggested_labels":    in.Proposal.SuggestedLabels,
+			"needs_manual_triage": in.NeedsManualTriage,
+		}),
+	}); err != nil {
+		return fmt.Errorf("hitl gate: record event: %w", err)
+	}
+	return nil
+}
+
+// RecordDecisionAndStatusActivity persists the reviewer's decision (or gate
+// timeout / max-revision exhaustion) alongside the resulting workflow status.
+func (a *Activities) RecordDecisionAndStatusActivity(ctx context.Context, in RecordDecisionInput) error {
+	if a == nil || a.deps.Trace == nil {
+		return nil
+	}
+	decisionJSON := mustJSON(in.Decision)
+	if err := a.deps.Trace.SaveDecision(ctx, in.WorkflowID, decisionJSON, in.Status); err != nil {
+		return fmt.Errorf("record decision: save decision: %w", err)
+	}
+	stepIdx := nextTraceStepIndex(ctx, a.deps.Trace, in.WorkflowID)
+	if err := a.deps.Trace.RecordEvent(ctx, trace.Event{
+		WorkflowID: in.WorkflowID,
+		StepIndex:  stepIdx,
+		Stage:      "hitl_gate",
+		EventType:  "hitl_decision",
+		InputJSON:  decisionJSON,
+		OutputJSON: mustJSON(map[string]any{
+			"status":         in.Status,
+			"revision_round": in.RevisionRound,
+			"note":           in.Note,
+		}),
+	}); err != nil {
+		return fmt.Errorf("record decision: record event: %w", err)
+	}
+	return nil
+}
+
+// UpdateStatusActivity performs a targeted run status update, ignoring
+// ErrNotFound when Stage 1 failed before the initial workflow_runs row existed.
+func (a *Activities) UpdateStatusActivity(ctx context.Context, in UpdateStatusInput) error {
+	if a == nil || a.deps.Trace == nil {
+		return nil
+	}
+	err := a.deps.Trace.UpdateRunStatus(ctx, in.WorkflowID, in.Status, in.ErrorText)
+	if errors.Is(err, trace.ErrNotFound) {
+		return nil
+	}
+	return err
+}
+
+// ExecuteApprovedWritesActivity implements Stage 5. Even though it runs inside
+// the worker process, every external mutation strictly traverses the Write-Tier
+// MCP airlock using a fresh, short-lived, single-use HMAC capability token bound
+// to the exact canonical payload digest. Raw capability tokens are never logged
+// into trace_events.
+func (a *Activities) ExecuteApprovedWritesActivity(ctx context.Context, in ExecuteApprovedWritesInput) (*ExecuteApprovedWritesOutput, error) {
+	if a == nil || a.deps.Provider == nil {
+		return nil, fmt.Errorf("workflow: github provider is not configured")
+	}
+	if a.deps.TokenManager == nil {
+		return nil, fmt.Errorf("workflow: token manager is not configured")
+	}
+
+	writeSrv := mcp.NewWriteServer(a.deps.Provider, a.deps.TokenManager)
+	writeSession, err := mcp.ConnectInMemory(ctx, writeSrv)
+	if err != nil {
+		return nil, fmt.Errorf("execute writes: connect write MCP: %w", err)
+	}
+	defer func() { _ = writeSession.Close() }()
+
+	out := &ExecuteApprovedWritesOutput{}
+
+	if strings.TrimSpace(in.CommentBody) != "" {
+		payloadHash := mcp.HashPayload(mcp.PostCommentPayload{
+			Repo:        in.Repo,
+			IssueNumber: in.IssueNumber,
+			Body:        in.CommentBody,
+		})
+		token, err := a.deps.TokenManager.Mint(ctx, mcp.ActionClaim{
+			WorkflowID:    in.WorkflowID,
+			Repo:          in.Repo,
+			IssueNumber:   in.IssueNumber,
+			Action:        mcp.ActionPostIssueComment,
+			PayloadSHA256: payloadHash,
+		}, a.deps.WriteTokenTTL)
+		if err != nil {
+			return nil, fmt.Errorf("execute writes: mint comment token: %w", err)
+		}
+
+		res, err := writeSession.CallTool(ctx, &sdkmcp.CallToolParams{
+			Name: mcp.ActionPostIssueComment,
+			Arguments: mcp.PostIssueCommentInput{
+				WorkflowID:    in.WorkflowID,
+				Repo:          in.Repo,
+				IssueNumber:   in.IssueNumber,
+				Body:          in.CommentBody,
+				ApprovalToken: token,
+			},
+		})
+		if err := checkMCPToolResult(mcp.ActionPostIssueComment, res, err); err != nil {
+			return nil, err
+		}
+
+		var commentOut mcp.PostIssueCommentOutput
+		_ = decodeMCPToolOutput(res, &commentOut)
+		out.CommentPosted = true
+		out.CommentID = commentOut.CommentID
+
+		if err := a.recordWriteEvent(ctx, in.WorkflowID, mcp.ActionPostIssueComment, map[string]any{
+			"workflow_id":    in.WorkflowID,
+			"repo":           in.Repo,
+			"issue_number":   in.IssueNumber,
+			"body":           in.CommentBody,
+			"payload_sha256": payloadHash,
+		}, commentOut); err != nil {
+			return nil, err
+		}
+	}
+
+	normalizedLabels := mcp.NormalizeLabels(in.Labels)
+	if len(normalizedLabels) > 0 {
+		payloadHash := mcp.HashPayload(mcp.AddLabelsPayload{
+			Repo:        in.Repo,
+			IssueNumber: in.IssueNumber,
+			Labels:      normalizedLabels,
+		})
+		token, err := a.deps.TokenManager.Mint(ctx, mcp.ActionClaim{
+			WorkflowID:    in.WorkflowID,
+			Repo:          in.Repo,
+			IssueNumber:   in.IssueNumber,
+			Action:        mcp.ActionAddIssueLabels,
+			PayloadSHA256: payloadHash,
+		}, a.deps.WriteTokenTTL)
+		if err != nil {
+			return nil, fmt.Errorf("execute writes: mint labels token: %w", err)
+		}
+
+		res, err := writeSession.CallTool(ctx, &sdkmcp.CallToolParams{
+			Name: mcp.ActionAddIssueLabels,
+			Arguments: mcp.AddIssueLabelsInput{
+				WorkflowID:    in.WorkflowID,
+				Repo:          in.Repo,
+				IssueNumber:   in.IssueNumber,
+				Labels:        normalizedLabels,
+				ApprovalToken: token,
+			},
+		})
+		if err := checkMCPToolResult(mcp.ActionAddIssueLabels, res, err); err != nil {
+			return nil, err
+		}
+
+		var labelsOut mcp.AddIssueLabelsOutput
+		if err := decodeMCPToolOutput(res, &labelsOut); err == nil && len(labelsOut.Labels) > 0 {
+			out.AppliedLabels = labelsOut.Labels
+		} else {
+			out.AppliedLabels = normalizedLabels
+		}
+
+		if err := a.recordWriteEvent(ctx, in.WorkflowID, mcp.ActionAddIssueLabels, map[string]any{
+			"workflow_id":    in.WorkflowID,
+			"repo":           in.Repo,
+			"issue_number":   in.IssueNumber,
+			"labels":         normalizedLabels,
+			"payload_sha256": payloadHash,
+		}, mcp.AddIssueLabelsOutput{Labels: out.AppliedLabels}); err != nil {
+			return nil, err
+		}
+	}
+
+	if a.deps.Trace != nil {
+		if err := a.deps.Trace.UpdateRunStatus(ctx, in.WorkflowID, trace.StatusCompleted, ""); err != nil {
+			return nil, fmt.Errorf("execute writes: update status COMPLETED: %w", err)
+		}
+	}
+	return out, nil
+}
+
+func (a *Activities) recordWriteEvent(ctx context.Context, workflowID, toolName string, input, output any) error {
+	if a.deps.Trace == nil {
+		return nil
+	}
+	stepIdx := nextTraceStepIndex(ctx, a.deps.Trace, workflowID)
+	if err := a.deps.Trace.RecordEvent(ctx, trace.Event{
+		WorkflowID: workflowID,
+		StepIndex:  stepIdx,
+		Stage:      "write_action",
+		EventType:  "write_action",
+		ToolName:   toolName,
+		InputJSON:  mustJSON(input),
+		OutputJSON: mustJSON(output),
+	}); err != nil {
+		return fmt.Errorf("execute writes: record %s event: %w", toolName, err)
+	}
+	return nil
+}
+
+func checkMCPToolResult(toolName string, res *sdkmcp.CallToolResult, callErr error) error {
+	if callErr != nil {
+		return fmt.Errorf("execute writes: call %s: %w", toolName, callErr)
+	}
+	if res == nil {
+		return fmt.Errorf("execute writes: call %s returned nil result", toolName)
+	}
+	if res.IsError {
+		msg := extractMCPText(res)
+		if msg == "" {
+			msg = "tool reported error"
+		}
+		return fmt.Errorf("execute writes: %s rejected: %s", toolName, msg)
+	}
+	return nil
+}
+
+func decodeMCPToolOutput(res *sdkmcp.CallToolResult, target any) error {
+	if res == nil || target == nil {
+		return fmt.Errorf("empty MCP tool result")
+	}
+	if res.StructuredContent != nil {
+		raw, err := json.Marshal(res.StructuredContent)
+		if err == nil {
+			if err := json.Unmarshal(raw, target); err == nil {
+				return nil
+			}
+		}
+	}
+	text := extractMCPText(res)
+	if strings.TrimSpace(text) == "" {
+		return fmt.Errorf("MCP tool result has no text content")
+	}
+	return json.Unmarshal([]byte(text), target)
+}
+
+func extractMCPText(res *sdkmcp.CallToolResult) string {
+	if res == nil {
+		return ""
+	}
+	var parts []string
+	for _, c := range res.Content {
+		if tc, ok := c.(*sdkmcp.TextContent); ok && tc.Text != "" {
+			parts = append(parts, tc.Text)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func nextTraceStepIndex(ctx context.Context, traceSvc *trace.Service, workflowID string) int {
+	if traceSvc == nil {
+		return 1
+	}
+	events, err := traceSvc.ListEvents(ctx, workflowID)
+	if err != nil || len(events) == 0 {
+		return 1
+	}
+	maxStep := 0
+	for _, ev := range events {
+		if ev.StepIndex > maxStep {
+			maxStep = ev.StepIndex
+		}
+	}
+	return maxStep + 1
+}
+
+func mustJSON(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
+}
