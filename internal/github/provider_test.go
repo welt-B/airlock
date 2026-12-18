@@ -76,6 +76,54 @@ func TestEnsureDemoRepo_CreatesGreenGitRepoWithCommitHistory(t *testing.T) {
 	}
 }
 
+func TestEnsureDemoRepo_FailedInitDoesNotLeavePartialGitRepo(t *testing.T) {
+	fixtureDir, err := filepath.Abs(filepath.Join("..", "..", "demo", "repo"))
+	if err != nil {
+		t.Fatalf("resolve fixtureDir: %v", err)
+	}
+	parent := t.TempDir()
+	runtimeDir := filepath.Join(parent, "ordergate")
+
+	// Case 1: non-existent fixtureDir fails without creating runtimeDir/.git.
+	if err := EnsureDemoRepo(filepath.Join(parent, "does-not-exist"), runtimeDir); err == nil {
+		t.Fatalf("expected error for non-existent fixtureDir")
+	}
+	if _, err := os.Stat(filepath.Join(runtimeDir, ".git")); !os.IsNotExist(err) {
+		t.Fatalf("expected no .git after failed non-existent fixtureDir call (stat err=%v)", err)
+	}
+
+	// Case 2: empty fixtureDir fails after git init in staging and still leaves
+	// no runtimeDir/.git and no leftover staging directories.
+	emptyFixture := filepath.Join(parent, "empty-fixture")
+	if err := os.MkdirAll(emptyFixture, 0o755); err != nil {
+		t.Fatalf("mkdir emptyFixture: %v", err)
+	}
+	if err := EnsureDemoRepo(emptyFixture, runtimeDir); err == nil {
+		t.Fatalf("expected error for empty fixtureDir")
+	}
+	if _, err := os.Stat(filepath.Join(runtimeDir, ".git")); !os.IsNotExist(err) {
+		t.Fatalf("expected no .git after post-init failure (stat err=%v)", err)
+	}
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		t.Fatalf("read parent dir: %v", err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".airlock-demo-staging-") {
+			t.Fatalf("leftover staging directory found: %s", entry.Name())
+		}
+	}
+
+	// Subsequent valid call must succeed cleanly with all 3 commits.
+	if err := EnsureDemoRepo(fixtureDir, runtimeDir); err != nil {
+		t.Fatalf("subsequent valid EnsureDemoRepo failed: %v", err)
+	}
+	lines := nonEmptyLines(runGitForTest(t, runtimeDir, "log", "--oneline"))
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 commits after recovery, got %d: %v", len(lines), lines)
+	}
+}
+
 func TestDemoProvider_ReadSeedAndPersistWritesIsolatedInSQLite(t *testing.T) {
 	ctx := context.Background()
 	seedPath, err := filepath.Abs(filepath.Join("..", "..", "demo", "issues", "seed_issues.json"))

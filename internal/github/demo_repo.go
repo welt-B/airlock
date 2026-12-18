@@ -88,26 +88,58 @@ func EnsureDemoRepo(fixtureDir, runtimeRepoDir string) error {
 		return fmt.Errorf("demo repo: stat runtime .git: %w", err)
 	}
 
-	if err := os.MkdirAll(absRuntime, 0o755); err != nil {
-		return fmt.Errorf("demo repo: mkdir runtimeRepoDir %q: %w", absRuntime, err)
+	// Refuse to clobber a pre-existing non-empty directory that has no .git.
+	preExistingEmptyDir := false
+	if rtInfo, err := os.Stat(absRuntime); err == nil {
+		if !rtInfo.IsDir() {
+			return fmt.Errorf("demo repo: runtimeRepoDir %q exists and is not a directory", absRuntime)
+		}
+		entries, err := os.ReadDir(absRuntime)
+		if err != nil {
+			return fmt.Errorf("demo repo: read runtimeRepoDir %q: %w", absRuntime, err)
+		}
+		if len(entries) > 0 {
+			return fmt.Errorf("demo repo: runtimeRepoDir %q exists and is non-empty without .git", absRuntime)
+		}
+		preExistingEmptyDir = true
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("demo repo: stat runtimeRepoDir %q: %w", absRuntime, err)
 	}
 
-	if err := runGit(absRuntime, nil, "init", "-b", "main"); err != nil {
+	parentDir := filepath.Dir(absRuntime)
+	if err := os.MkdirAll(parentDir, 0o755); err != nil {
+		return fmt.Errorf("demo repo: mkdir parent of runtimeRepoDir %q: %w", parentDir, err)
+	}
+
+	// Stage inside a sibling directory on the same filesystem so publishing
+	// runtimeRepoDir is atomic; failures never leave a partial .git behind.
+	stagingDir, err := os.MkdirTemp(parentDir, ".airlock-demo-staging-*")
+	if err != nil {
+		return fmt.Errorf("demo repo: create staging dir under %q: %w", parentDir, err)
+	}
+	defer func() {
+		if stagingDir != "" {
+			_ = os.RemoveAll(stagingDir)
+		}
+	}()
+
+	if err := runGit(stagingDir, nil, "init", "-b", "main"); err != nil {
 		return fmt.Errorf("demo repo: git init: %w", err)
 	}
 
 	copied := make(map[string]bool)
+	commits := 0
 	for _, stage := range ordergateStages {
 		stageCopied := 0
 		for _, rel := range stage.paths {
-			n, err := copyPathIfExists(absFixture, absRuntime, rel, copied)
+			n, err := copyPathIfExists(absFixture, stagingDir, rel, copied)
 			if err != nil {
 				return fmt.Errorf("demo repo: copy %q for stage %q: %w", rel, stage.message, err)
 			}
 			stageCopied += n
 		}
 		if stage.rest {
-			n, err := copyRemainingFiles(absFixture, absRuntime, copied)
+			n, err := copyRemainingFiles(absFixture, stagingDir, copied)
 			if err != nil {
 				return fmt.Errorf("demo repo: copy remaining files for stage %q: %w", stage.message, err)
 			}
@@ -117,7 +149,7 @@ func EnsureDemoRepo(fixtureDir, runtimeRepoDir string) error {
 			continue
 		}
 
-		if err := runGit(absRuntime, nil, "add", "-A"); err != nil {
+		if err := runGit(stagingDir, nil, "add", "-A"); err != nil {
 			return fmt.Errorf("demo repo: git add for stage %q: %w", stage.message, err)
 		}
 		commitEnv := append(os.Environ(),
@@ -126,7 +158,7 @@ func EnsureDemoRepo(fixtureDir, runtimeRepoDir string) error {
 		)
 		// Pass author/committer identity inline so users without global git config succeed.
 		if err := runGit(
-			absRuntime,
+			stagingDir,
 			commitEnv,
 			"-c", "user.name=demo",
 			"-c", "user.email=demo@airlock.local",
@@ -135,7 +167,25 @@ func EnsureDemoRepo(fixtureDir, runtimeRepoDir string) error {
 		); err != nil {
 			return fmt.Errorf("demo repo: git commit %q: %w", stage.message, err)
 		}
+		commits++
 	}
+	if commits == 0 {
+		return fmt.Errorf("demo repo: fixtureDir %q contains no files to commit", absFixture)
+	}
+
+	if preExistingEmptyDir {
+		// os.Remove only succeeds if absRuntime is still empty.
+		if err := os.Remove(absRuntime); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("demo repo: prepare empty runtimeRepoDir %q: %w", absRuntime, err)
+		}
+	}
+	if err := os.Rename(stagingDir, absRuntime); err != nil {
+		if _, statErr := os.Stat(filepath.Join(absRuntime, ".git")); statErr == nil {
+			return nil
+		}
+		return fmt.Errorf("demo repo: publish runtimeRepoDir %q: %w", absRuntime, err)
+	}
+	stagingDir = ""
 
 	return nil
 }
