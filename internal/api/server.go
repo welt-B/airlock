@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go.temporal.io/api/enums/v1"
@@ -33,9 +34,12 @@ import (
 var embeddedUI embed.FS
 
 const (
-	maxAPIBodyBytes     = 1 << 20 // 1 MiB
-	maxWebhookBodyBytes = 2 << 20 // 2 MiB
-	signaturePrefix     = "sha256="
+	maxAPIBodyBytes        = 1 << 20 // 1 MiB
+	maxWebhookBodyBytes    = 2 << 20 // 2 MiB
+	signaturePrefix        = "sha256="
+	defaultProviderTimeout = 5 * time.Second
+	defaultIssueCacheTTL   = 15 * time.Second
+	maxIssueCacheEntries   = 256
 )
 
 // ErrWorkflowAlreadyRunning indicates that Temporal rejected a start request
@@ -122,6 +126,8 @@ type ServerDeps struct {
 	Mode              string
 	Trace             *trace.Service
 	Provider          github.Provider
+	ProviderTimeout   time.Duration
+	IssueCacheTTL     time.Duration
 	Workflows         WorkflowStarterSignaler
 	WebhookSecret     string
 	ApprovalTimeout   time.Duration
@@ -156,9 +162,19 @@ type githubWebhookPayload struct {
 	} `json:"issue"`
 }
 
+type cachedIssue struct {
+	issue     *github.Issue
+	comments  []github.Comment
+	expiresAt time.Time
+}
+
 type server struct {
-	deps   ServerDeps
-	uiHTML []byte
+	deps            ServerDeps
+	uiHTML          []byte
+	providerTimeout time.Duration
+	issueCacheTTL   time.Duration
+	cacheMu         sync.RWMutex
+	issueCache      map[string]cachedIssue
 }
 
 // DeterministicWorkflowID maps repo ("owner/name") and issueNumber to the
@@ -201,9 +217,20 @@ func NewServer(deps ServerDeps) http.Handler {
 	if deps.Mode == "" {
 		deps.Mode = "demo"
 	}
+	providerTimeout := deps.ProviderTimeout
+	if providerTimeout <= 0 {
+		providerTimeout = defaultProviderTimeout
+	}
+	issueCacheTTL := deps.IssueCacheTTL
+	if issueCacheTTL <= 0 && deps.Mode == "github" {
+		issueCacheTTL = defaultIssueCacheTTL
+	}
 	s := &server{
-		deps:   deps,
-		uiHTML: uiBytes,
+		deps:            deps,
+		uiHTML:          uiBytes,
+		providerTimeout: providerTimeout,
+		issueCacheTTL:   issueCacheTTL,
+		issueCache:      make(map[string]cachedIssue),
 	}
 
 	mux := http.NewServeMux()
@@ -344,21 +371,113 @@ func (s *server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Best-effort enrichment from Provider so UI renders full issue context and
-	// newly posted comments even if the remote issue tracker is momentarily unavailable.
+	// Best-effort, timeout-bounded, TTL-cached enrichment from Provider so UI
+	// renders full issue context without exhausting GitHub rate limits or hanging
+	// goroutines when the remote tracker is slow.
 	if s.deps.Provider != nil && run.Repo != "" && run.IssueNumber > 0 {
-		if iss, err := s.deps.Provider.GetIssue(r.Context(), run.Repo, run.IssueNumber); err == nil && iss != nil {
+		iss, comments := s.fetchIssueContext(r.Context(), run.Repo, run.IssueNumber)
+		if iss != nil {
 			resp.Issue = iss
-			if len(iss.Comments) > 0 {
-				resp.Comments = iss.Comments
-			}
 		}
-		if comments, err := s.deps.Provider.ListIssueComments(r.Context(), run.Repo, run.IssueNumber); err == nil && comments != nil {
+		if comments != nil {
 			resp.Comments = comments
 		}
 	}
 
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *server) fetchIssueContext(ctx context.Context, repo string, issueNumber int) (*github.Issue, []github.Comment) {
+	cacheKey := fmt.Sprintf("%s#%d", repo, issueNumber)
+	if s.issueCacheTTL > 0 {
+		if iss, comments, ok := s.getCachedIssue(cacheKey); ok {
+			return iss, comments
+		}
+	}
+
+	pCtx, cancel := context.WithTimeout(ctx, s.providerTimeout)
+	defer cancel()
+
+	var (
+		iss      *github.Issue
+		comments []github.Comment
+	)
+	if fetched, err := s.deps.Provider.GetIssue(pCtx, repo, issueNumber); err == nil && fetched != nil {
+		iss = cloneIssue(fetched)
+		if fetched.Comments != nil {
+			// Providers like DemoProvider already embed comments; skip the duplicate call.
+			comments = append([]github.Comment(nil), fetched.Comments...)
+		}
+	}
+	if comments == nil && pCtx.Err() == nil {
+		if fetchedComments, err := s.deps.Provider.ListIssueComments(pCtx, repo, issueNumber); err == nil && fetchedComments != nil {
+			comments = append([]github.Comment(nil), fetchedComments...)
+		}
+	}
+
+	if s.issueCacheTTL > 0 && iss != nil {
+		s.putCachedIssue(cacheKey, iss, comments)
+	}
+	return iss, comments
+}
+
+func (s *server) getCachedIssue(key string) (*github.Issue, []github.Comment, bool) {
+	now := time.Now()
+	s.cacheMu.RLock()
+	entry, ok := s.issueCache[key]
+	s.cacheMu.RUnlock()
+	if !ok || !now.Before(entry.expiresAt) {
+		return nil, nil, false
+	}
+	return cloneIssue(entry.issue), append([]github.Comment(nil), entry.comments...), true
+}
+
+func (s *server) putCachedIssue(key string, iss *github.Issue, comments []github.Comment) {
+	now := time.Now()
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	if len(s.issueCache) >= maxIssueCacheEntries {
+		for k, v := range s.issueCache {
+			if !now.Before(v.expiresAt) {
+				delete(s.issueCache, k)
+			}
+		}
+		if len(s.issueCache) >= maxIssueCacheEntries {
+			for k := range s.issueCache {
+				delete(s.issueCache, k)
+				break
+			}
+		}
+	}
+	s.issueCache[key] = cachedIssue{
+		issue:     cloneIssue(iss),
+		comments:  append([]github.Comment(nil), comments...),
+		expiresAt: now.Add(s.issueCacheTTL),
+	}
+}
+
+func (s *server) invalidateIssueCache(repo string, issueNumber int) {
+	if s.issueCacheTTL <= 0 || repo == "" || issueNumber <= 0 {
+		return
+	}
+	key := fmt.Sprintf("%s#%d", repo, issueNumber)
+	s.cacheMu.Lock()
+	delete(s.issueCache, key)
+	s.cacheMu.Unlock()
+}
+
+func cloneIssue(iss *github.Issue) *github.Issue {
+	if iss == nil {
+		return nil
+	}
+	cp := *iss
+	if iss.Labels != nil {
+		cp.Labels = append([]string(nil), iss.Labels...)
+	}
+	if iss.Comments != nil {
+		cp.Comments = append([]github.Comment(nil), iss.Comments...)
+	}
+	return &cp
 }
 
 func (s *server) handleGetRunTraces(w http.ResponseWriter, r *http.Request) {
@@ -433,6 +552,11 @@ func (s *server) handleDecision(w http.ResponseWriter, r *http.Request) {
 		}
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("signal workflow: %v", err))
 		return
+	}
+	if s.deps.Trace != nil && s.issueCacheTTL > 0 {
+		if run, err := s.deps.Trace.GetRun(r.Context(), wfID); err == nil && run != nil {
+			s.invalidateIssueCache(run.Repo, run.IssueNumber)
+		}
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"workflow_id": wfID,
@@ -510,6 +634,7 @@ func (s *server) startIssueWorkflow(w http.ResponseWriter, r *http.Request, repo
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("start workflow: %v", err))
 		return
 	}
+	s.invalidateIssueCache(repo, issueNumber)
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"workflow_id":     wfID,
 		"run_id":          runID,

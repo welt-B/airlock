@@ -72,13 +72,26 @@ func (f *fakeWorkflows) SignalApproval(_ context.Context, workflowID string, dec
 }
 
 type stubProvider struct {
-	issues   map[string]*github.Issue
-	comments map[string][]github.Comment
+	mu           sync.Mutex
+	issues       map[string]*github.Issue
+	comments     map[string][]github.Comment
+	getIssueFn   func(ctx context.Context, repo string, number int) (*github.Issue, error)
+	getCalls     int
+	commentCalls int
 }
 
-func (p *stubProvider) GetIssue(_ context.Context, repo string, number int) (*github.Issue, error) {
+func (p *stubProvider) GetIssue(ctx context.Context, repo string, number int) (*github.Issue, error) {
+	p.mu.Lock()
+	p.getCalls++
+	fn := p.getIssueFn
+	p.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, repo, number)
+	}
 	key := fmt.Sprintf("%s#%d", repo, number)
+	p.mu.Lock()
 	iss, ok := p.issues[key]
+	p.mu.Unlock()
 	if !ok {
 		return nil, github.ErrNotFound
 	}
@@ -87,6 +100,9 @@ func (p *stubProvider) GetIssue(_ context.Context, repo string, number int) (*gi
 }
 
 func (p *stubProvider) ListIssueComments(_ context.Context, repo string, number int) ([]github.Comment, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.commentCalls++
 	key := fmt.Sprintf("%s#%d", repo, number)
 	return append([]github.Comment(nil), p.comments[key]...), nil
 }
@@ -547,6 +563,166 @@ func TestWebhook_HMACAndIdempotentTrigger(t *testing.T) {
 		}
 		if s.input.Repo != "acme/api" || s.input.IssueNumber != 42 {
 			t.Errorf("start[%d].input = %+v, want acme/api#42", i, s.input)
+		}
+	}
+}
+
+func TestAPI_ProviderEnrichmentCacheTimeoutAndNoDuplicateComments(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. In github mode, repeated GET /api/runs/{id} hits the TTL cache instead of
+	// calling GitHub twice, and POST /decision invalidates that cache entry.
+	traceSvc := newTestTrace(t)
+	fw := newFakeWorkflows()
+	wfID := DeterministicWorkflowID("acme/api", 9)
+	if err := traceSvc.UpsertRun(ctx, trace.RunRecord{
+		WorkflowID:  wfID,
+		Repo:        "acme/api",
+		IssueNumber: 9,
+		IssueTitle:  "Rate limiter stall",
+		Status:      trace.StatusAwaitingApproval,
+	}); err != nil {
+		t.Fatalf("UpsertRun: %v", err)
+	}
+	prov := &stubProvider{
+		issues: map[string]*github.Issue{
+			"acme/api#9": {
+				Number: 9,
+				Title:  "Rate limiter stall",
+				Body:   "Details",
+				State:  "open",
+			},
+		},
+		comments: map[string][]github.Comment{
+			"acme/api#9": {{ID: 1, Author: "alice", Body: "repro confirmed"}},
+		},
+	}
+	srv := NewServer(ServerDeps{
+		Mode:          "github",
+		Trace:         traceSvc,
+		Provider:      prov,
+		Workflows:     fw,
+		IssueCacheTTL: 5 * time.Second,
+	})
+
+	for i := 0; i < 2; i++ {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/runs/"+wfID, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET #%d status = %d, want 200", i+1, rec.Code)
+		}
+	}
+	if prov.getCalls != 1 || prov.commentCalls != 1 {
+		t.Fatalf("expected 1 GetIssue and 1 ListIssueComments (cache hit), got get=%d comments=%d", prov.getCalls, prov.commentCalls)
+	}
+
+	// Decision invalidates cache so next GET refreshes issue context.
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/runs/"+wfID+"/decision",
+		strings.NewReader(`{"action":"approve","reviewer":"bob"}`)))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("POST decision status = %d, want 202", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/runs/"+wfID, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("post-decision GET status = %d, want 200", rec.Code)
+	}
+	if prov.getCalls != 2 || prov.commentCalls != 2 {
+		t.Fatalf("expected cache invalidation after decision (get=2, comments=2), got get=%d comments=%d", prov.getCalls, prov.commentCalls)
+	}
+
+	// 2. When GetIssue already embeds Comments (non-nil, e.g. DemoProvider),
+	// ListIssueComments must not be called redundantly.
+	embeddedProv := &stubProvider{
+		issues: map[string]*github.Issue{
+			"demo/ordergate#2": {
+				Number:   2,
+				Title:    "Embedded comments",
+				Comments: []github.Comment{{ID: 7, Author: "demo", Body: "embedded"}},
+			},
+		},
+	}
+	wfDemo := DeterministicWorkflowID("demo/ordergate", 2)
+	if err := traceSvc.UpsertRun(ctx, trace.RunRecord{
+		WorkflowID:  wfDemo,
+		Repo:        "demo/ordergate",
+		IssueNumber: 2,
+		Status:      trace.StatusAwaitingApproval,
+	}); err != nil {
+		t.Fatalf("UpsertRun demo: %v", err)
+	}
+	demoSrv := NewServer(ServerDeps{
+		Mode:     "demo",
+		Trace:    traceSvc,
+		Provider: embeddedProv,
+	})
+	rec = httptest.NewRecorder()
+	demoSrv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/runs/"+wfDemo, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("demo GET status = %d, want 200", rec.Code)
+	}
+	var detail RunDetailResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+		t.Fatalf("decode demo detail: %v", err)
+	}
+	if len(detail.Comments) != 1 || detail.Comments[0].Author != "demo" {
+		t.Fatalf("unexpected embedded comments: %+v", detail.Comments)
+	}
+	if embeddedProv.commentCalls != 0 {
+		t.Fatalf("expected 0 duplicate ListIssueComments calls, got %d", embeddedProv.commentCalls)
+	}
+
+	// 3. Slow/hanging provider is bounded by ProviderTimeout and returns 200 with persisted run.
+	hangingProv := &stubProvider{
+		getIssueFn: func(ctx context.Context, _ string, _ int) (*github.Issue, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+	timeoutSrv := NewServer(ServerDeps{
+		Mode:            "github",
+		Trace:           traceSvc,
+		Provider:        hangingProv,
+		ProviderTimeout: 40 * time.Millisecond,
+	})
+	start := time.Now()
+	rec = httptest.NewRecorder()
+	timeoutSrv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/runs/"+wfID, nil))
+	elapsed := time.Since(start)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("timeout GET status = %d, want 200", rec.Code)
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("expected bounded provider enrichment timeout, took %v", elapsed)
+	}
+	if hangingProv.commentCalls != 0 {
+		t.Fatalf("expected ListIssueComments skipped after GetIssue timeout, got %d", hangingProv.commentCalls)
+	}
+}
+
+func TestAPI_UIIncludesClickableCitationsAndSafePolling(t *testing.T) {
+	srv := NewServer(ServerDeps{
+		Mode:  "github",
+		Trace: newTestTrace(t),
+	})
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / status = %d, want 200", rec.Code)
+	}
+	html := rec.Body.String()
+	for _, want := range []string{
+		`<button type="button" class="cite-chip`,
+		`data-cite="`,
+		`safeGitHubCitationURL`,
+		`https://github.com/`,
+		`preserveGateMsg`,
+		`detailLoadError`,
+		`TERMINAL_STATUSES`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("GET / HTML missing %q", want)
 		}
 	}
 }
