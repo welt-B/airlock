@@ -500,21 +500,14 @@ func extractCodeQuery(cleanText string) string {
 }
 
 func detectRepairTurn(msgs []Message) (bool, string) {
-	seenAssistantJSON := false
-	for i := len(msgs) - 1; i >= 0; i-- {
-		m := msgs[i]
-		if m.Role == RoleUser && seenAssistantJSON {
-			return true, m.Content
-		}
-		if m.Role == RoleAssistant && len(m.ToolCalls) == 0 && strings.Contains(m.Content, "{") {
-			seenAssistantJSON = true
-			continue
-		}
-		if m.Role == RoleTool {
-			return false, ""
-		}
+	if len(msgs) < 2 || msgs[len(msgs)-1].Role != RoleUser {
+		return false, ""
 	}
-	return false, ""
+	prev := msgs[len(msgs)-2]
+	if prev.Role != RoleAssistant || len(prev.ToolCalls) > 0 || !strings.Contains(prev.Content, "{") {
+		return false, ""
+	}
+	return true, msgs[len(msgs)-1].Content
 }
 
 func collectObservedEvidence(msgs []Message, callNamesByID map[string]string) observedEvidence {

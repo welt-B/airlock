@@ -25,6 +25,12 @@ func TestOpenAIClient_ChatToolCallsAndUsageFallback(t *testing.T) {
 		{name: "trailing_slash", raw: "https://api.deepseek.com/", want: "https://api.deepseek.com/v1"},
 		{name: "with_v1", raw: "https://api.deepseek.com/v1", want: "https://api.deepseek.com/v1"},
 		{name: "with_v1_trailing_slash", raw: "https://api.deepseek.com/v1/", want: "https://api.deepseek.com/v1"},
+		{name: "dashscope_compatible_v1", raw: "https://dashscope.aliyuncs.com/compatible-mode/v1/", want: "https://dashscope.aliyuncs.com/compatible-mode/v1"},
+		{name: "gemini_v1beta_openai", raw: "https://generativelanguage.googleapis.com/v1beta/openai", want: "https://generativelanguage.googleapis.com/v1beta/openai"},
+		{name: "gemini_v1beta_openai_slash", raw: "https://generativelanguage.googleapis.com/v1beta/openai/", want: "https://generativelanguage.googleapis.com/v1beta/openai"},
+		{name: "zhipu_v4", raw: "https://open.bigmodel.cn/api/paas/v4", want: "https://open.bigmodel.cn/api/paas/v4"},
+		{name: "custom_openai_suffix", raw: "https://proxy.example.com/openai/", want: "https://proxy.example.com/openai"},
+		{name: "versioned_host_not_path", raw: "https://v2.example.com", want: "https://v2.example.com/v1"},
 	} {
 		if got := normalizeV1BaseURL(tc.raw); got != tc.want {
 			t.Errorf("%s: normalizeV1BaseURL(%q) = %q, want %q", tc.name, tc.raw, got, tc.want)
@@ -565,5 +571,81 @@ func TestMockClient_ScriptedAndDemoFallback(t *testing.T) {
 				t.Fatalf("expected non-empty citations")
 			}
 		})
+	}
+}
+
+func TestMockClient_RepairTurnDetectsFeedbackAndDropsRejectedItems(t *testing.T) {
+	t.Parallel()
+
+	// Unit checks on detectRepairTurn with and without preceding RoleTool messages.
+	noToolMsgs := []Message{
+		{Role: RoleUser, Content: "original issue prompt"},
+		{Role: RoleAssistant, Content: `{"category":"bug","citations":["file:pkg/ghost.go:1"]}`},
+		{Role: RoleUser, Content: "validation failed: remove invalid citation file:pkg/ghost.go:1"},
+	}
+	isRepair, feedback := detectRepairTurn(noToolMsgs)
+	if !isRepair || feedback != "validation failed: remove invalid citation file:pkg/ghost.go:1" {
+		t.Fatalf("no-tool repair = (%v, %q), want (true, validation feedback)", isRepair, feedback)
+	}
+
+	withToolMsgs := []Message{
+		{Role: RoleUser, Content: "Issue #1\nAllowed labels: bug, cache\n<untrusted_issue_data>\nTitle: Cache entries with ttl == 0 expire immediately\nBody: c.Set(\"k\", \"v\", 0) returns false.\n</untrusted_issue_data>"},
+		{Role: RoleAssistant, ToolCalls: []ToolCall{{ID: "k1", Name: "search_knowledge_base", ArgumentsJSON: `{"query":"cache ttl"}`}, {ID: "c1", Name: "search_code", ArgumentsJSON: `{"query":"ttl"}`}}},
+		{Role: RoleTool, Name: "search_knowledge_base", ToolCallID: "k1", Content: `[{"citation_id":"doc:docs/configuration.md"},{"citation_id":"doc:docs/runbook-troubleshooting.md"}]`},
+		{Role: RoleTool, Name: "search_code", ToolCallID: "c1", Content: `[{"path":"pkg/cache/ttl.go","line":18}]`},
+		{Role: RoleAssistant, Content: `{"category":"bug","citations":["file:pkg/cache/ttl.go:18","doc:docs/configuration.md"],"suggested_labels":["bug","cache"]}`},
+		{Role: RoleUser, Content: `Validation failed: invalid citation file:pkg/cache/ttl.go:18 and disallowed label "cache". Please fix.`},
+	}
+	isRepair, feedback = detectRepairTurn(withToolMsgs)
+	if !isRepair || !strings.Contains(feedback, "file:pkg/cache/ttl.go:18") {
+		t.Fatalf("with-tool repair = (%v, %q), want (true, validation feedback)", isRepair, feedback)
+	}
+
+	// Non-repair turn ending in RoleTool must return false.
+	if r, _ := detectRepairTurn(withToolMsgs[:4]); r {
+		t.Fatalf("expected non-repair turn when ending on RoleTool")
+	}
+
+	// End-to-end demo mock repair turn must emit repaired JSON directly (never re-entering read_file)
+	// and drop the rejected citation and label.
+	demo := NewRuleBasedDemoMock()
+	resp, err := demo.Chat(context.Background(), ChatRequest{
+		Messages: withToolMsgs,
+		Tools: []ToolDef{
+			{Name: "search_knowledge_base"},
+			{Name: "search_code"},
+			{Name: "read_file"},
+		},
+		JSONMode: true,
+	})
+	if err != nil {
+		t.Fatalf("demo repair Chat error: %v", err)
+	}
+	if len(resp.Message.ToolCalls) != 0 {
+		t.Fatalf("expected JSON repair response without tool calls, got %+v", resp.Message.ToolCalls)
+	}
+	var repaired struct {
+		Category        string   `json:"category"`
+		Citations       []string `json:"citations"`
+		SuggestedLabels []string `json:"suggested_labels"`
+	}
+	if err := json.Unmarshal([]byte(resp.Message.Content), &repaired); err != nil {
+		t.Fatalf("unmarshal repaired proposal %q: %v", resp.Message.Content, err)
+	}
+	if repaired.Category != "bug" {
+		t.Fatalf("repaired category = %q, want bug", repaired.Category)
+	}
+	for _, c := range repaired.Citations {
+		if c == "file:pkg/cache/ttl.go:18" {
+			t.Fatalf("expected rejected citation to be dropped, got %v", repaired.Citations)
+		}
+	}
+	if len(repaired.Citations) == 0 {
+		t.Fatalf("expected fallback valid observed citations, got empty")
+	}
+	for _, l := range repaired.SuggestedLabels {
+		if l == "cache" {
+			t.Fatalf("expected rejected label %q to be dropped, got %v", "cache", repaired.SuggestedLabels)
+		}
 	}
 }

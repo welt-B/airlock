@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -103,15 +105,21 @@ func NewOpenAIClient(cfg OpenAIConfig) *OpenAIClient {
 	}
 }
 
+var reVersionedPath = regexp.MustCompile(`(?i)/(?:v\d+(?:alpha|beta)?(?:/|$)|openai$)`)
+
 func normalizeV1BaseURL(raw string) string {
 	u := strings.TrimRight(strings.TrimSpace(raw), "/")
 	if u == "" {
 		return defaultOpenAIBaseURL
 	}
-	if !strings.HasSuffix(u, "/v1") {
-		u += "/v1"
+	path := u
+	if parsed, err := url.Parse(u); err == nil {
+		path = parsed.Path
 	}
-	return u
+	if reVersionedPath.MatchString(path) {
+		return u
+	}
+	return u + "/v1"
 }
 
 type openAIChatRequest struct {
