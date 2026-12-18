@@ -553,6 +553,161 @@ func TestInvestigator_RuleBasedDemoMockWithRealReadServer(t *testing.T) {
 	}
 }
 
+func TestInvestigator_RejectsToolCallsDuringSchemaRepair(t *testing.T) {
+	ctx := context.Background()
+	repoPath, readSession, traceSvc := setupTestEnv(t)
+
+	t.Run("retries without executing unexpected tool call and keeps history valid", func(t *testing.T) {
+		var capturedRequests []llm.ChatRequest
+		recordingLLM := &capturingChatClient{
+			onChat: func(req llm.ChatRequest) {
+				capturedRequests = append(capturedRequests, cloneRequest(req))
+			},
+			inner: llm.NewMockClient(
+				llm.MockTurn{
+					Message: llm.Message{
+						Role: llm.RoleAssistant,
+						ToolCalls: []llm.ToolCall{
+							{ID: "r1", Name: "read_file", ArgumentsJSON: `{"path":"pkg/cache/ttl.go","start_line":1,"end_line":20}`},
+						},
+					},
+				},
+				llm.MockTurn{
+					Message: llm.Message{
+						Role:    llm.RoleAssistant,
+						Content: `{"category":"invalid","summary":"","citations":[],"suggested_labels":[],"draft_comment":""}`,
+					},
+				},
+				llm.MockTurn{
+					Message: llm.Message{
+						Role: llm.RoleAssistant,
+						ToolCalls: []llm.ToolCall{
+							{ID: "sneaky_repair_call", Name: "search_code", ArgumentsJSON: `{"query":"Cache"}`},
+						},
+					},
+				},
+				llm.MockTurn{
+					Message: llm.Message{
+						Role: llm.RoleAssistant,
+						Content: `{
+							"category": "bug",
+							"summary": "Grounded TTL bug after rejecting repair-turn tool call",
+							"citations": ["file:pkg/cache/ttl.go:1-20"],
+							"suggested_labels": ["bug"],
+							"draft_comment": "Verified in file:pkg/cache/ttl.go:1-20.",
+							"needs_code_fix": true
+						}`,
+					},
+				},
+			),
+		}
+
+		inv := NewInvestigator(recordingLLM, traceSvc, BudgetConfig{MaxAutoRepairs: 2})
+		res, err := inv.Run(ctx, readSession, InvestigationInput{
+			WorkflowID:    "wf-repair-toolcall-retry",
+			Repo:          github.DemoRepoName,
+			RepoPath:      repoPath,
+			Issue:         github.Issue{Number: 99, Title: "TTL bug", Body: "Details"},
+			AllowedLabels: []string{"bug", "needs-info"},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if res.NeedsManualTriage {
+			t.Fatalf("expected repaired proposal to pass, got manual triage: %q", res.Proposal.ManualTriageReason)
+		}
+		if res.StepsUsed != 1 {
+			t.Fatalf("StepsUsed = %d, want 1 (repair-turn tool call must not execute)", res.StepsUsed)
+		}
+		if res.SchemaRepairs != 2 {
+			t.Fatalf("SchemaRepairs = %d, want 2", res.SchemaRepairs)
+		}
+
+		// Verify trace recorded only the initial read_file tool call.
+		events, err := traceSvc.ListEvents(ctx, "wf-repair-toolcall-retry")
+		if err != nil {
+			t.Fatalf("ListEvents: %v", err)
+		}
+		var toolEvents []string
+		for _, ev := range events {
+			if ev.EventType == "tool_call" {
+				toolEvents = append(toolEvents, ev.ToolName)
+			}
+		}
+		if !reflect.DeepEqual(toolEvents, []string{"read_file"}) {
+			t.Fatalf("trace tool_call events = %v, want [read_file]", toolEvents)
+		}
+
+		// Verify turn 4 history stripped ToolCalls from the rejected repair message
+		// and included the forbidden-tool error in the follow-up repair prompt.
+		if len(capturedRequests) != 4 {
+			t.Fatalf("expected 4 LLM calls, got %d", len(capturedRequests))
+		}
+		turn4Msgs := capturedRequests[3].Messages
+		prevAssistant := turn4Msgs[len(turn4Msgs)-2]
+		if prevAssistant.Role != llm.RoleAssistant || len(prevAssistant.ToolCalls) != 0 {
+			t.Fatalf("expected rejected repair assistant msg with ToolCalls stripped, got %+v", prevAssistant)
+		}
+		repairPrompt := turn4Msgs[len(turn4Msgs)-1]
+		if repairPrompt.Role != llm.RoleUser || !strings.Contains(repairPrompt.Content, "tool calls are forbidden during schema repair") {
+			t.Fatalf("unexpected repair prompt after rejected tool call: %+v", repairPrompt)
+		}
+	})
+
+	t.Run("escalates when MaxAutoRepairs is exhausted by repair-turn tool call", func(t *testing.T) {
+		mockLLM := llm.NewMockClient(
+			llm.MockTurn{
+				Message: llm.Message{
+					Role:    llm.RoleAssistant,
+					Content: `{"category":"invalid","summary":"","citations":[],"suggested_labels":[],"draft_comment":""}`,
+				},
+			},
+			llm.MockTurn{
+				Message: llm.Message{
+					Role: llm.RoleAssistant,
+					ToolCalls: []llm.ToolCall{
+						{ID: "bad_repair_call", Name: "read_file", ArgumentsJSON: `{"path":"pkg/cache/ttl.go","start_line":1,"end_line":5}`},
+					},
+				},
+			},
+		)
+
+		inv := NewInvestigator(mockLLM, traceSvc, BudgetConfig{MaxAutoRepairs: 1})
+		res, err := inv.Run(ctx, readSession, InvestigationInput{
+			WorkflowID:    "wf-repair-toolcall-escalate",
+			Repo:          github.DemoRepoName,
+			RepoPath:      repoPath,
+			Issue:         github.Issue{Number: 100, Title: "Bad repair", Body: "Details"},
+			AllowedLabels: []string{"bug", "needs-info"},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if !res.NeedsManualTriage {
+			t.Fatalf("expected NeedsManualTriage=true after repair-turn tool call exhausted MaxAutoRepairs")
+		}
+		if res.StepsUsed != 0 {
+			t.Fatalf("StepsUsed = %d, want 0", res.StepsUsed)
+		}
+		if res.SchemaRepairs != 1 {
+			t.Fatalf("SchemaRepairs = %d, want 1", res.SchemaRepairs)
+		}
+		if !strings.Contains(res.Proposal.ManualTriageReason, "tool calls are forbidden during schema repair") {
+			t.Fatalf("ManualTriageReason = %q, want mention of forbidden tool calls during schema repair", res.Proposal.ManualTriageReason)
+		}
+
+		events, err := traceSvc.ListEvents(ctx, "wf-repair-toolcall-escalate")
+		if err != nil {
+			t.Fatalf("ListEvents: %v", err)
+		}
+		for _, ev := range events {
+			if ev.EventType == "tool_call" {
+				t.Fatalf("expected zero tool_call trace events, found %+v", ev)
+			}
+		}
+	})
+}
+
 func setupTestEnv(t *testing.T) (repoPath string, readSession *sdkmcp.ClientSession, traceSvc *trace.Service) {
 	t.Helper()
 	ctx := context.Background()

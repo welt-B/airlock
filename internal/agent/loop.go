@@ -178,42 +178,59 @@ func (inv *Investigator) Run(ctx context.Context, readSession *sdkmcp.ClientSess
 			return escalate(fmt.Sprintf("investigation exceeded MaxTotalTokens budget (%d > %d)", totalTokens, inv.budgets.MaxTotalTokens)), nil
 		}
 
+		var errs []string
+		historyMsg := assistantMsg
 		if len(assistantMsg.ToolCalls) > 0 {
-			if stepsUsed >= inv.budgets.MaxSteps {
-				return escalate(fmt.Sprintf("investigation reached MaxSteps budget (%d) without producing a final proposal", inv.budgets.MaxSteps)), nil
-			}
-			stepsUsed++
-			messages = append(messages, assistantMsg)
-
-			for _, tc := range assistantMsg.ToolCalls {
-				toolContent, err := inv.executeReadTool(ctx, readSession, in.WorkflowID, nextTraceStep(), tc, observedCitations)
-				if err != nil {
-					return nil, err
+			if inRepair {
+				// Never execute tool calls emitted during schema repair; strip
+				// ToolCalls from history so OpenAI-compatible APIs do not reject
+				// an unanswered tool_calls turn on the next retry.
+				errs = []string{"tool calls are forbidden during schema repair; return ONLY a valid JSON object matching TriageProposal"}
+				historyMsg = llm.Message{
+					Role:    llm.RoleAssistant,
+					Content: assistantMsg.Content,
 				}
-				messages = append(messages, llm.Message{
-					Role:       llm.RoleTool,
-					Name:       tc.Name,
-					ToolCallID: tc.ID,
-					Content:    toolContent,
-				})
+				if strings.TrimSpace(historyMsg.Content) == "" {
+					historyMsg.Content = "(rejected unexpected tool call response during schema repair)"
+				}
+			} else {
+				if stepsUsed >= inv.budgets.MaxSteps {
+					return escalate(fmt.Sprintf("investigation reached MaxSteps budget (%d) without producing a final proposal", inv.budgets.MaxSteps)), nil
+				}
+				stepsUsed++
+				messages = append(messages, assistantMsg)
+
+				for _, tc := range assistantMsg.ToolCalls {
+					toolContent, err := inv.executeReadTool(ctx, readSession, in.WorkflowID, nextTraceStep(), tc, observedCitations)
+					if err != nil {
+						return nil, err
+					}
+					messages = append(messages, llm.Message{
+						Role:       llm.RoleTool,
+						Name:       tc.Name,
+						ToolCallID: tc.ID,
+						Content:    toolContent,
+					})
+				}
+				continue
 			}
-			continue
+		} else {
+			proposal, validateErrs := ValidateProposal(assistantMsg.Content, in.RepoPath, in.AllowedLabels, observedCitations)
+			if len(validateErrs) == 0 {
+				return &InvestigationResult{
+					Proposal:          *proposal,
+					NeedsManualTriage: false,
+					StepsUsed:         stepsUsed,
+					PromptTokens:      promptTokens,
+					CompletionTokens:  completionTokens,
+					TotalTokens:       totalTokens,
+					SchemaRepairs:     repairsUsed,
+				}, nil
+			}
+			errs = validateErrs
 		}
 
-		proposal, errs := ValidateProposal(assistantMsg.Content, in.RepoPath, in.AllowedLabels, observedCitations)
-		if len(errs) == 0 {
-			return &InvestigationResult{
-				Proposal:          *proposal,
-				NeedsManualTriage: false,
-				StepsUsed:         stepsUsed,
-				PromptTokens:      promptTokens,
-				CompletionTokens:  completionTokens,
-				TotalTokens:       totalTokens,
-				SchemaRepairs:     repairsUsed,
-			}, nil
-		}
-
-		messages = append(messages, assistantMsg)
+		messages = append(messages, historyMsg)
 		if repairsUsed >= inv.budgets.MaxAutoRepairs {
 			reason := fmt.Sprintf("exhausted MaxAutoRepairs (%d) due to validation errors: %s", inv.budgets.MaxAutoRepairs, strings.Join(errs, "; "))
 			if err := inv.recordEvent(ctx, in.WorkflowID, trace.Event{
