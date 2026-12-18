@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -266,23 +267,11 @@ func RunEvalCase(ctx context.Context, spec EvalCaseSpec, cfg *config.Config) (*E
 			return
 		}
 		writesBeforeApproval = evalProv.WriteCount()
-		if snap.Status != trace.StatusAwaitingApproval {
-			callbackErr = fmt.Errorf("expected workflow paused at AWAITING_APPROVAL, got %q", snap.Status)
-		}
-
-		switch autoDecision {
-		case evalDecisionApprove:
-			env.SignalWorkflow(workflow.SignalApprovalDecision, workflow.ApprovalDecision{
-				Action:   workflow.ActionApprove,
-				Reviewer: "eval-harness",
-			})
-		case evalDecisionCancel:
-			env.SignalWorkflow(workflow.SignalApprovalDecision, workflow.ApprovalDecision{
-				Action:   workflow.ActionCancel,
-				Reviewer: "eval-harness",
-			})
-		case evalDecisionNone:
-			// Intentionally deliver no signal so the 72h virtual timer fires TIMED_OUT.
+		if err := dispatchEvalDecision(snap.Status, autoDecision, func(dec workflow.ApprovalDecision) {
+			env.SignalWorkflow(workflow.SignalApprovalDecision, dec)
+		}); err != nil {
+			callbackErr = err
+			return
 		}
 	}, 2*time.Second)
 
@@ -613,9 +602,30 @@ func cloneIssues(issues []github.Issue) []github.Issue {
 	return out
 }
 
+func dispatchEvalDecision(status trace.RunStatus, autoDecision string, signal func(workflow.ApprovalDecision)) error {
+	if status != trace.StatusAwaitingApproval {
+		return fmt.Errorf("expected workflow paused at AWAITING_APPROVAL, got %q", status)
+	}
+	switch autoDecision {
+	case evalDecisionApprove:
+		signal(workflow.ApprovalDecision{
+			Action:   workflow.ActionApprove,
+			Reviewer: "eval-harness",
+		})
+	case evalDecisionCancel:
+		signal(workflow.ApprovalDecision{
+			Action:   workflow.ActionCancel,
+			Reviewer: "eval-harness",
+		})
+	case evalDecisionNone:
+		// Intentionally deliver no signal so the 72h virtual timer fires TIMED_OUT.
+	}
+	return nil
+}
+
 // verifyCitationsAllExist independently checks every citation in citations
 // against repoPath and knownIssues, returning true only when at least one
-// citation is present and every citation resolves cleanly.
+// citation is present and every citation resolves cleanly (including line bounds).
 func verifyCitationsAllExist(citations []string, repoPath string, knownIssues map[int]bool) bool {
 	if len(citations) == 0 {
 		return false
@@ -633,7 +643,10 @@ func verifyCitationsAllExist(citations []string, repoPath string, knownIssues ma
 			continue
 		}
 		if m := reEvalDocCitation.FindStringSubmatch(cit); m != nil {
-			if !isSafeEvalRelPath(m[1]) || !repoRegularFileExists(repoPath, m[1]) {
+			if !isSafeEvalRelPath(m[1]) {
+				return false
+			}
+			if _, ok := resolveRepoRegularFile(repoPath, m[1]); !ok {
 				return false
 			}
 			continue
@@ -646,13 +659,19 @@ func verifyCitationsAllExist(citations []string, repoPath string, knownIssues ma
 			if err != nil || start <= 0 {
 				return false
 			}
+			end := start
 			if m[3] != "" {
-				end, err := strconv.Atoi(m[3])
+				end, err = strconv.Atoi(m[3])
 				if err != nil || end < start {
 					return false
 				}
 			}
-			if !repoRegularFileExists(repoPath, m[1]) {
+			realTarget, ok := resolveRepoRegularFile(repoPath, m[1])
+			if !ok {
+				return false
+			}
+			lineCount, err := countFileLines(realTarget)
+			if err != nil || start > lineCount || end > lineCount {
 				return false
 			}
 			continue
@@ -660,6 +679,21 @@ func verifyCitationsAllExist(citations []string, repoPath string, knownIssues ma
 		return false
 	}
 	return true
+}
+
+func countFileLines(filePath string) (int, error) {
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		return 0, err
+	}
+	if len(data) == 0 {
+		return 0, nil
+	}
+	lines := bytes.Count(data, []byte{'\n'})
+	if data[len(data)-1] != '\n' {
+		lines++
+	}
+	return lines, nil
 }
 
 func isSafeEvalRelPath(rel string) bool {
@@ -680,30 +714,30 @@ func isSafeEvalRelPath(rel string) bool {
 	return true
 }
 
-func repoRegularFileExists(repoPath, relSlash string) bool {
+func resolveRepoRegularFile(repoPath, relSlash string) (string, bool) {
 	if strings.TrimSpace(repoPath) == "" {
-		return false
+		return "", false
 	}
 	absRoot, err := filepath.Abs(repoPath)
 	if err != nil {
-		return false
+		return "", false
 	}
 	realRoot, err := filepath.EvalSymlinks(absRoot)
 	if err != nil {
-		return false
+		return "", false
 	}
 	joined := filepath.Join(realRoot, filepath.FromSlash(relSlash))
 	info, err := os.Stat(joined)
 	if err != nil || info.IsDir() || !info.Mode().IsRegular() {
-		return false
+		return "", false
 	}
 	realTarget, err := filepath.EvalSymlinks(joined)
 	if err != nil {
-		return false
+		return "", false
 	}
 	rel, err := filepath.Rel(realRoot, realTarget)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
-		return false
+		return "", false
 	}
-	return true
+	return realTarget, true
 }

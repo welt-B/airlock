@@ -16,6 +16,7 @@ import (
 	"github.com/airlock-dev/airlock/internal/config"
 	"github.com/airlock-dev/airlock/internal/github"
 	"github.com/airlock-dev/airlock/internal/trace"
+	"github.com/airlock-dev/airlock/internal/workflow"
 )
 
 func testDemoConfig(t *testing.T) *config.Config {
@@ -234,6 +235,8 @@ func TestRunEvalCase_ExplicitRepoPathReadOnlyAndCitationVerification(t *testing.
 	}
 	for _, bad := range []string{
 		"file:pkg/does/not/exist.go:1",
+		"file:pkg/cache/ttl.go:99999",
+		"file:pkg/ratelimit/limiter.go:1-99999",
 		"file:../../etc/passwd:1",
 		"file:pkg/ratelimit/limiter.go:10-2",
 		"doc:docs/missing.md",
@@ -244,6 +247,67 @@ func TestRunEvalCase_ExplicitRepoPathReadOnlyAndCitationVerification(t *testing.
 		if verifyCitationsAllExist([]string{bad}, repoDir, knownIssues) {
 			t.Fatalf("expected citation %q to fail verification", bad)
 		}
+	}
+
+	// Boundary checks for empty files and files without a trailing newline.
+	boundsRepo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(boundsRepo, "empty.go"), nil, 0o600); err != nil {
+		t.Fatalf("write empty.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(boundsRepo, "twolines.go"), []byte("line1\nline2"), 0o600); err != nil {
+		t.Fatalf("write twolines.go: %v", err)
+	}
+	if verifyCitationsAllExist([]string{"file:empty.go:1"}, boundsRepo, nil) {
+		t.Fatalf("expected empty.go:1 to fail line-bounds verification")
+	}
+	if !verifyCitationsAllExist([]string{"file:twolines.go:1-2"}, boundsRepo, nil) {
+		t.Fatalf("expected twolines.go:1-2 to pass line-bounds verification")
+	}
+	if verifyCitationsAllExist([]string{"file:twolines.go:3"}, boundsRepo, nil) {
+		t.Fatalf("expected twolines.go:3 to fail line-bounds verification")
+	}
+}
+
+func TestDispatchEvalDecision_OnlySignalsWhenAwaitingApproval(t *testing.T) {
+	for _, status := range []trace.RunStatus{
+		trace.StatusInvestigating,
+		trace.StatusCompleted,
+		trace.StatusCancelled,
+		trace.StatusFailed,
+	} {
+		for _, auto := range []string{evalDecisionApprove, evalDecisionCancel, evalDecisionNone} {
+			signaled := false
+			err := dispatchEvalDecision(status, auto, func(workflow.ApprovalDecision) {
+				signaled = true
+			})
+			if err == nil {
+				t.Fatalf("status=%q auto=%q: expected error when not AWAITING_APPROVAL", status, auto)
+			}
+			if signaled {
+				t.Fatalf("status=%q auto=%q: must not signal workflow before AWAITING_APPROVAL", status, auto)
+			}
+		}
+	}
+
+	var got []workflow.ApprovalDecision
+	if err := dispatchEvalDecision(trace.StatusAwaitingApproval, evalDecisionApprove, func(d workflow.ApprovalDecision) {
+		got = append(got, d)
+	}); err != nil || len(got) != 1 || got[0].Action != workflow.ActionApprove {
+		t.Fatalf("approve at AWAITING_APPROVAL: err=%v got=%+v", err, got)
+	}
+
+	got = nil
+	if err := dispatchEvalDecision(trace.StatusAwaitingApproval, evalDecisionCancel, func(d workflow.ApprovalDecision) {
+		got = append(got, d)
+	}); err != nil || len(got) != 1 || got[0].Action != workflow.ActionCancel {
+		t.Fatalf("cancel at AWAITING_APPROVAL: err=%v got=%+v", err, got)
+	}
+
+	got = nil
+	if err := dispatchEvalDecision(trace.StatusAwaitingApproval, evalDecisionNone, func(d workflow.ApprovalDecision) {
+		got = append(got, d)
+	}); err != nil || len(got) != 0 {
+		t.Fatalf("none at AWAITING_APPROVAL: err=%v got=%+v", err, got)
 	}
 }
 
