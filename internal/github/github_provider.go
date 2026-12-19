@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -26,6 +27,7 @@ type GitHubProvider struct {
 	token         string
 	reposCacheDir string
 	httpClient    *http.Client
+	gitRemoteURL  string
 }
 
 // NewGitHubProvider constructs a GitHubProvider targeting apiBaseURL. When
@@ -72,6 +74,25 @@ type ghComment struct {
 	User      ghUser    `json:"user"`
 	Body      string    `json:"body"`
 	CreatedAt time.Time `json:"created_at"`
+}
+
+type ghRepo struct {
+	DefaultBranch string `json:"default_branch"`
+}
+
+type ghPullRequest struct {
+	Number    int       `json:"number"`
+	Title     string    `json:"title"`
+	Body      string    `json:"body"`
+	HTMLURL   string    `json:"html_url"`
+	Draft     bool      `json:"draft"`
+	CreatedAt time.Time `json:"created_at"`
+	Head      struct {
+		Ref string `json:"ref"`
+	} `json:"head"`
+	Base struct {
+		Ref string `json:"ref"`
+	} `json:"base"`
 }
 
 // GetIssue fetches issue metadata, body, and labels from GitHub REST v3.
@@ -273,6 +294,112 @@ func (g *GitHubProvider) AddIssueLabels(ctx context.Context, repo string, number
 	return out, nil
 }
 
+// CreateDraftPR applies req.UnifiedDiff on a new branch inside an isolated
+// temporary clone, pushes that branch via env-based GIT_CONFIG_* credentials,
+// and opens a draft pull request via GitHub REST v3.
+func (g *GitHubProvider) CreateDraftPR(ctx context.Context, req CreateDraftPRRequest) (*PullRequest, error) {
+	owner, name, err := parseOwnerRepo(req.Repo)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(req.Title) == "" {
+		return nil, fmt.Errorf("github: draft PR title must not be empty")
+	}
+	if !isSafeBranchName(req.HeadBranch) {
+		return nil, fmt.Errorf("github: unsafe head branch name %q", req.HeadBranch)
+	}
+	if strings.TrimSpace(req.UnifiedDiff) == "" {
+		return nil, fmt.Errorf("github: draft PR unified_diff must not be empty")
+	}
+
+	baseBranch := strings.TrimSpace(req.BaseBranch)
+	if baseBranch == "" {
+		var meta ghRepo
+		repoEndpoint := fmt.Sprintf("/repos/%s/%s", url.PathEscape(owner), url.PathEscape(name))
+		if err := g.doJSON(ctx, http.MethodGet, repoEndpoint, nil, &meta); err != nil {
+			return nil, err
+		}
+		baseBranch = strings.TrimSpace(meta.DefaultBranch)
+		if baseBranch == "" {
+			baseBranch = "main"
+		}
+	}
+	if !isSafeBranchName(baseBranch) {
+		return nil, fmt.Errorf("github: unsafe base branch name %q", baseBranch)
+	}
+
+	if _, err := g.ResolveRepoPath(ctx, req.Repo); err != nil {
+		return nil, err
+	}
+
+	tmpRoot, err := os.MkdirTemp("", "airlock-pr-*")
+	if err != nil {
+		return nil, fmt.Errorf("github: create temp PR workspace: %w", err)
+	}
+	defer func() { _ = removeDirAllForce(tmpRoot) }()
+
+	workDir := filepath.Join(tmpRoot, "work")
+	remoteURL := g.cloneURL(owner, name)
+	if err := g.runGitCtx(ctx, "clone", "--depth", "50", "--branch", baseBranch, remoteURL, workDir); err != nil {
+		return nil, fmt.Errorf("github: git clone %s (%s): %w", req.Repo, baseBranch, err)
+	}
+	if err := g.runGitCtx(ctx, "-C", workDir, "checkout", "-b", req.HeadBranch); err != nil {
+		return nil, fmt.Errorf("github: git checkout -b %s: %w", req.HeadBranch, err)
+	}
+	if err := g.runGitInputCtx(ctx, req.UnifiedDiff, "-C", workDir, "apply"); err != nil {
+		return nil, fmt.Errorf("github: git apply unified diff: %w", err)
+	}
+	if err := g.runGitCtx(ctx, "-C", workDir, "add", "-A"); err != nil {
+		return nil, fmt.Errorf("github: git add: %w", err)
+	}
+	if err := g.runGitCtx(
+		ctx,
+		"-C", workDir,
+		"-c", "user.name=airlock-bot",
+		"-c", "user.email=airlock@local",
+		"-c", "commit.gpgsign=false",
+		"commit", "-m", req.Title,
+	); err != nil {
+		return nil, fmt.Errorf("github: git commit: %w", err)
+	}
+	if err := g.runGitCtx(ctx, "-C", workDir, "push", "--", "origin", "HEAD:refs/heads/"+req.HeadBranch); err != nil {
+		return nil, fmt.Errorf("github: git push %s: %w", req.HeadBranch, err)
+	}
+
+	var raw ghPullRequest
+	payload := map[string]any{
+		"title": req.Title,
+		"body":  req.Body,
+		"head":  req.HeadBranch,
+		"base":  baseBranch,
+		"draft": true,
+	}
+	pullsEndpoint := fmt.Sprintf("/repos/%s/%s/pulls", url.PathEscape(owner), url.PathEscape(name))
+	if err := g.doJSON(ctx, http.MethodPost, pullsEndpoint, payload, &raw); err != nil {
+		return nil, err
+	}
+
+	headRef := raw.Head.Ref
+	if headRef == "" {
+		headRef = req.HeadBranch
+	}
+	baseRef := raw.Base.Ref
+	if baseRef == "" {
+		baseRef = baseBranch
+	}
+	return &PullRequest{
+		Number:      raw.Number,
+		Title:       raw.Title,
+		Body:        raw.Body,
+		HeadBranch:  headRef,
+		BaseBranch:  baseRef,
+		HTMLURL:     raw.HTMLURL,
+		UnifiedDiff: req.UnifiedDiff,
+		Draft:       raw.Draft,
+		CreatedAt:   raw.CreatedAt,
+	}, nil
+}
+
 func (g *GitHubProvider) doJSON(ctx context.Context, method, pathAndQuery string, body any, out any) error {
 	var reqBody io.Reader
 	if body != nil {
@@ -330,6 +457,9 @@ func (g *GitHubProvider) doJSON(ctx context.Context, method, pathAndQuery string
 }
 
 func (g *GitHubProvider) cloneURL(owner, name string) string {
+	if strings.TrimSpace(g.gitRemoteURL) != "" {
+		return g.gitRemoteURL
+	}
 	u, err := url.Parse(g.apiBaseURL)
 	if err == nil && u.Host != "" && !strings.EqualFold(u.Host, "api.github.com") {
 		return fmt.Sprintf("%s://%s/%s/%s.git", u.Scheme, u.Host, owner, name)
@@ -360,7 +490,14 @@ func (g *GitHubProvider) gitCommand(ctx context.Context, args ...string) *exec.C
 }
 
 func (g *GitHubProvider) runGitCtx(ctx context.Context, args ...string) error {
+	return g.runGitInputCtx(ctx, "", args...)
+}
+
+func (g *GitHubProvider) runGitInputCtx(ctx context.Context, stdin string, args ...string) error {
 	cmd := g.gitCommand(ctx, args...)
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
@@ -372,6 +509,25 @@ func (g *GitHubProvider) runGitCtx(ctx context.Context, args ...string) error {
 		return fmt.Errorf("%w: %s", err, msg)
 	}
 	return nil
+}
+
+func removeDirAllForce(dir string) error {
+	if _, err := os.Stat(dir); os.IsNotExist(err) {
+		return nil
+	}
+	// Git pack files are read-only on Windows, so clear write bits before RemoveAll.
+	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		if d.IsDir() {
+			_ = os.Chmod(path, 0o700)
+		} else {
+			_ = os.Chmod(path, 0o600)
+		}
+		return nil
+	})
+	return os.RemoveAll(dir)
 }
 
 func convertGHIssue(raw ghIssue) Issue {

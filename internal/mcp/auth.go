@@ -6,10 +6,10 @@
 //   - Read-Tier (NewReadServer) exposes strictly read-only repository and
 //     knowledge-base tools to the untrusted triage agent loop. It never
 //     registers write tools or holds a github.Provider handle.
-//   - Write-Tier (NewWriteServer) exposes only post_issue_comment and
-//     add_issue_labels. Every invocation must present a valid, unexpired,
-//     unconsumed capability token whose HMAC covers the exact WorkflowID,
-//     Repo, IssueNumber, Action, and canonical payload SHA-256 hash.
+//   - Write-Tier (NewWriteServer) exposes only post_issue_comment,
+//     add_issue_labels, and create_draft_pr. Every invocation must present a
+//     valid, unexpired, unconsumed capability token whose HMAC covers the exact
+//     WorkflowID, Repo, IssueNumber, Action, and canonical payload SHA-256 hash.
 //
 // Splitting servers physically and backing nonces with a SQLite PRIMARY KEY
 // table (used_approval_nonces) ensures that even a completely prompt-injected
@@ -39,6 +39,8 @@ const (
 	ActionPostIssueComment = "post_issue_comment"
 	// ActionAddIssueLabels is the canonical Write-Tier action name for adding issue labels.
 	ActionAddIssueLabels = "add_issue_labels"
+	// ActionCreateDraftPR is the canonical Write-Tier action name for creating a draft pull request.
+	ActionCreateDraftPR = "create_draft_pr"
 
 	nonceByteLen = 16
 )
@@ -83,6 +85,19 @@ type AddLabelsPayload struct {
 	Labels      []string `json:"labels"`
 }
 
+// CreateDraftPRPayload is the canonical payload hashed for ActionCreateDraftPR.
+// Both the approval minter and Write-Tier server must hash this exact struct
+// with DiffSHA256 set to HashStringSHA256(unifiedDiff).
+type CreateDraftPRPayload struct {
+	Repo        string `json:"repo"`
+	IssueNumber int    `json:"issue_number"`
+	Title       string `json:"title"`
+	Body        string `json:"body"`
+	HeadBranch  string `json:"head_branch"`
+	BaseBranch  string `json:"base_branch"`
+	DiffSHA256  string `json:"diff_sha256"`
+}
+
 // NormalizeLabels trims whitespace, drops empty values, deduplicates exact label
 // strings, and returns a sorted non-nil slice for deterministic hashing.
 func NormalizeLabels(labels []string) []string {
@@ -108,6 +123,12 @@ func HashPayload(v any) string {
 		panic(fmt.Sprintf("mcp: HashPayload: marshal %T: %v", v, err))
 	}
 	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// HashStringSHA256 returns the lowercase hex SHA-256 digest of s.
+func HashStringSHA256(s string) string {
+	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
 }
 

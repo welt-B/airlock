@@ -538,6 +538,290 @@ func TestGitHubProvider_ResolveRepoPathRefreshesWorkingTree(t *testing.T) {
 	}
 }
 
+func TestDemoProvider_CreateDraftPRAndListPullRequests(t *testing.T) {
+	ctx := context.Background()
+	seedPath, err := filepath.Abs(filepath.Join("..", "..", "demo", "issues", "seed_issues.json"))
+	if err != nil {
+		t.Fatalf("resolve seedPath: %v", err)
+	}
+	demoRootDir, err := filepath.Abs(filepath.Join("..", "..", "demo"))
+	if err != nil {
+		t.Fatalf("resolve demoRootDir: %v", err)
+	}
+
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "airlock.db")
+	runtimeRepoDir := filepath.Join(tmp, "demo-repo")
+
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	provider, err := NewDemoProvider(st, seedPath, demoRootDir, runtimeRepoDir)
+	if err != nil {
+		t.Fatalf("NewDemoProvider: %v", err)
+	}
+
+	repoPath, err := provider.ResolveRepoPath(ctx, DemoRepoName)
+	if err != nil {
+		t.Fatalf("ResolveRepoPath: %v", err)
+	}
+	// Build a guaranteed-applicable unified diff against the checked-out demo file without keeping edits.
+	targetFile := filepath.Join(repoPath, "pkg", "cache", "ttl.go")
+	origBytes, err := os.ReadFile(targetFile)
+	if err != nil {
+		t.Fatalf("read ttl.go: %v", err)
+	}
+	updatedBytes := strings.Replace(string(origBytes), "expiresAt := c.now().Add(ttl)", "var expiresAt time.Time\n\tif ttl > 0 {\n\t\texpiresAt = c.now().Add(ttl)\n\t}", 1)
+	if updatedBytes == string(origBytes) {
+		t.Fatalf("expected ttl.go snippet not found")
+	}
+	if err := os.WriteFile(targetFile, []byte(updatedBytes), 0o644); err != nil {
+		t.Fatalf("temp edit ttl.go: %v", err)
+	}
+	validDiff := runGitForTest(t, repoPath, "diff", "--", "pkg/cache/ttl.go")
+	runGitForTest(t, repoPath, "checkout", "--", "pkg/cache/ttl.go")
+
+	// Corrupt/malformed diffs must be rejected by git apply --check.
+	badDiffs := []string{
+		"",
+		"not a valid unified diff\n",
+		"--- a/pkg/cache/ttl.go\n+++ b/pkg/cache/ttl.go\n@@ -1,1 +1,1 @@\n-nonexistent line\n+replacement\n",
+	}
+	for i, diff := range badDiffs {
+		if _, err := provider.CreateDraftPR(ctx, CreateDraftPRRequest{
+			Repo:        DemoRepoName,
+			IssueNumber: 1,
+			Title:       "Bad diff PR",
+			Body:        "Should fail",
+			HeadBranch:  "airlock/bad-diff",
+			UnifiedDiff: diff,
+		}); err == nil {
+			t.Errorf("badDiff[%d]: expected CreateDraftPR error for malformed diff", i)
+		}
+	}
+
+	// Unsafe branch names, empty title, missing issue, and unknown repo must fail.
+	badReqs := []CreateDraftPRRequest{
+		{Repo: DemoRepoName, IssueNumber: 1, Title: "Unsafe flag branch", HeadBranch: "--exec=evil", UnifiedDiff: validDiff},
+		{Repo: DemoRepoName, IssueNumber: 1, Title: "Dotdot branch", HeadBranch: "airlock/../main", UnifiedDiff: validDiff},
+		{Repo: DemoRepoName, IssueNumber: 1, Title: "Space branch", HeadBranch: "airlock/bad branch", UnifiedDiff: validDiff},
+		{Repo: DemoRepoName, IssueNumber: 1, Title: "   ", HeadBranch: "airlock/empty-title", UnifiedDiff: validDiff},
+		{Repo: DemoRepoName, IssueNumber: 999, Title: "Missing issue", HeadBranch: "airlock/missing-issue", UnifiedDiff: validDiff},
+		{Repo: "demo/other", IssueNumber: 1, Title: "Wrong repo", HeadBranch: "airlock/wrong-repo", UnifiedDiff: validDiff},
+	}
+	for i, req := range badReqs {
+		if _, err := provider.CreateDraftPR(ctx, req); err == nil {
+			t.Errorf("badReq[%d] (%s): expected CreateDraftPR error", i, req.Title)
+		}
+	}
+
+	emptyPRs, err := provider.ListPullRequests(ctx, DemoRepoName)
+	if err != nil {
+		t.Fatalf("ListPullRequests (empty): %v", err)
+	}
+	if len(emptyPRs) != 0 {
+		t.Fatalf("expected 0 PRs after rejected calls, got %d", len(emptyPRs))
+	}
+
+	pr1, err := provider.CreateDraftPR(ctx, CreateDraftPRRequest{
+		Repo:        DemoRepoName,
+		IssueNumber: 1,
+		Title:       "Fix ttl == 0 handling",
+		Body:        "Fixes #1",
+		HeadBranch:  "airlock/fix-issue-1",
+		BaseBranch:  "",
+		UnifiedDiff: validDiff,
+	})
+	if err != nil {
+		t.Fatalf("CreateDraftPR #1: %v", err)
+	}
+	if pr1.Number <= 0 || !pr1.Draft || pr1.BaseBranch != "main" || pr1.HeadBranch != "airlock/fix-issue-1" {
+		t.Fatalf("unexpected pr1: %+v", pr1)
+	}
+	if pr1.HTMLURL != "demo://demo/ordergate/pull/1" {
+		t.Fatalf("pr1.HTMLURL = %q, want demo://demo/ordergate/pull/1", pr1.HTMLURL)
+	}
+	if pr1.UnifiedDiff != validDiff {
+		t.Fatalf("pr1.UnifiedDiff mismatch")
+	}
+
+	// Demo checkout must remain completely clean (git apply --check is read-only).
+	if status := strings.TrimSpace(runGitForTest(t, repoPath, "status", "--porcelain")); status != "" {
+		t.Fatalf("expected clean demo repo after CreateDraftPR, got:\n%s", status)
+	}
+
+	pr2, err := provider.CreateDraftPR(ctx, CreateDraftPRRequest{
+		Repo:        DemoRepoName,
+		IssueNumber: 1,
+		Title:       "Second draft PR",
+		Body:        "Follow-up for #1",
+		HeadBranch:  "airlock/fix-issue-1-v2",
+		BaseBranch:  "main",
+		UnifiedDiff: validDiff,
+	})
+	if err != nil {
+		t.Fatalf("CreateDraftPR #2: %v", err)
+	}
+
+	prs, err := provider.ListPullRequests(ctx, DemoRepoName)
+	if err != nil {
+		t.Fatalf("ListPullRequests: %v", err)
+	}
+	if len(prs) != 2 || prs[0].Number != pr2.Number || prs[1].Number != pr1.Number {
+		t.Fatalf("expected PRs ordered DESC [%d, %d], got %+v", pr2.Number, pr1.Number, prs)
+	}
+}
+
+func TestGitHubProvider_CreateDraftPRAgainstBareRemoteAndMockServer(t *testing.T) {
+	const token = "ghp_draft_pr_secret_token"
+	ctx := context.Background()
+	root := t.TempDir()
+	bareDir := filepath.Join(root, "remote.git")
+	workDir := filepath.Join(root, "work")
+	cacheDir := filepath.Join(root, "cache")
+
+	if out, err := exec.Command("git", "init", "--bare", bareDir).CombinedOutput(); err != nil {
+		t.Fatalf("git init --bare: %v\n%s", err, string(out))
+	}
+	if out, err := exec.Command("git", "init", "-b", "main", workDir).CombinedOutput(); err != nil {
+		if out2, err2 := exec.Command("git", "init", workDir).CombinedOutput(); err2 != nil {
+			t.Fatalf("git init work: %v (%s) / %v (%s)", err, string(out), err2, string(out2))
+		}
+	}
+	runGitForTest(t, workDir, "config", "user.email", "test@airlock.local")
+	runGitForTest(t, workDir, "config", "user.name", "Airlock Test")
+	readmePath := filepath.Join(workDir, "README.md")
+	if err := os.WriteFile(readmePath, []byte("line 1\nline 2\n"), 0o644); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	runGitForTest(t, workDir, "add", ".")
+	runGitForTest(t, workDir, "commit", "-m", "initial commit")
+	bareURL := "file://" + filepath.ToSlash(bareDir)
+	if !strings.HasPrefix(bareURL, "file:///") {
+		bareURL = "file:///" + filepath.ToSlash(bareDir)
+	}
+	runGitForTest(t, workDir, "remote", "add", "origin", bareURL)
+	runGitForTest(t, workDir, "push", "-u", "origin", "main")
+	runGitForTest(t, bareDir, "symbolic-ref", "HEAD", "refs/heads/main")
+
+	// Generate valid unified diff without committing it to main.
+	if err := os.WriteFile(readmePath, []byte("line 1\nline 2 patched\n"), 0o644); err != nil {
+		t.Fatalf("write patched README: %v", err)
+	}
+	validDiff := runGitForTest(t, workDir, "diff", "--", "README.md")
+	runGitForTest(t, workDir, "checkout", "--", "README.md")
+
+	var (
+		gotRepoGet bool
+		gotPRPost  bool
+		prPayload  map[string]any
+	)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /repos/acme/widget", func(w http.ResponseWriter, r *http.Request) {
+		gotRepoGet = true
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			t.Errorf("GET repo wrong auth header: %q", r.Header.Get("Authorization"))
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"default_branch": "main",
+		})
+	})
+	mux.HandleFunc("POST /repos/acme/widget/pulls", func(w http.ResponseWriter, r *http.Request) {
+		gotPRPost = true
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			t.Errorf("POST pulls wrong auth header: %q", r.Header.Get("Authorization"))
+		}
+		if err := json.NewDecoder(r.Body).Decode(&prPayload); err != nil {
+			t.Errorf("decode POST pulls body: %v", err)
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"number":     12,
+			"title":      prPayload["title"],
+			"body":       prPayload["body"],
+			"html_url":   "https://github.com/acme/widget/pull/12",
+			"draft":      prPayload["draft"],
+			"created_at": "2026-12-19T07:00:00Z",
+			"head":       map[string]any{"ref": prPayload["head"]},
+			"base":       map[string]any{"ref": prPayload["base"]},
+		})
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	p := NewGitHubProvider(srv.URL, token, cacheDir, srv.Client())
+	p.gitRemoteURL = bareURL
+
+	// Verify push command uses env-based auth and never exposes token in argv.
+	pushCmd := p.gitCommand(ctx, "-C", workDir, "push", "--", "origin", "HEAD:refs/heads/airlock/fix-7")
+	wantCreds := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
+	for _, arg := range pushCmd.Args {
+		if strings.Contains(arg, token) || strings.Contains(arg, wantCreds) || strings.Contains(strings.ToLower(arg), "extraheader") {
+			t.Fatalf("git push argv leaked auth credential: %v", pushCmd.Args)
+		}
+	}
+	if !strings.Contains(strings.Join(pushCmd.Env, "\n"), "GIT_CONFIG_COUNT=1") {
+		t.Fatalf("git push Env missing GIT_CONFIG_COUNT=1")
+	}
+
+	// Unsafe branch name and malformed diff must fail before pushing or calling POST /pulls.
+	if _, err := p.CreateDraftPR(ctx, CreateDraftPRRequest{
+		Repo:        "acme/widget",
+		IssueNumber: 7,
+		Title:       "Bad branch",
+		HeadBranch:  "-bad-branch",
+		UnifiedDiff: validDiff,
+	}); err == nil {
+		t.Fatalf("expected error for unsafe branch name")
+	}
+	if _, err := p.CreateDraftPR(ctx, CreateDraftPRRequest{
+		Repo:        "acme/widget",
+		IssueNumber: 7,
+		Title:       "Bad diff",
+		HeadBranch:  "airlock/bad-diff",
+		UnifiedDiff: "not a valid diff\n",
+	}); err == nil {
+		t.Fatalf("expected error for invalid diff")
+	}
+	if gotPRPost {
+		t.Fatalf("POST /pulls must not be called when validation or git apply fails")
+	}
+
+	pr, err := p.CreateDraftPR(ctx, CreateDraftPRRequest{
+		Repo:        "acme/widget",
+		IssueNumber: 7,
+		Title:       "Fix README typo",
+		Body:        "Closes #7",
+		HeadBranch:  "airlock/fix-7",
+		BaseBranch:  "",
+		UnifiedDiff: validDiff,
+	})
+	if err != nil {
+		t.Fatalf("CreateDraftPR: %v", err)
+	}
+	if !gotRepoGet || !gotPRPost {
+		t.Fatalf("expected GET repo (%v) and POST pulls (%v)", gotRepoGet, gotPRPost)
+	}
+	if prPayload["draft"] != true || prPayload["head"] != "airlock/fix-7" || prPayload["base"] != "main" {
+		t.Fatalf("unexpected POST /pulls payload: %+v", prPayload)
+	}
+	if pr.Number != 12 || !pr.Draft || pr.HeadBranch != "airlock/fix-7" || pr.BaseBranch != "main" || pr.HTMLURL != "https://github.com/acme/widget/pull/12" {
+		t.Fatalf("unexpected returned PR: %+v", pr)
+	}
+
+	// Verify the branch was pushed to the bare remote with the applied diff and main is untouched.
+	pushedContent := runGitForTest(t, bareDir, "show", "airlock/fix-7:README.md")
+	if !strings.Contains(pushedContent, "line 2 patched") {
+		t.Fatalf("expected pushed branch README.md to contain patch, got %q", pushedContent)
+	}
+	mainContent := runGitForTest(t, bareDir, "show", "main:README.md")
+	if strings.Contains(mainContent, "patched") {
+		t.Fatalf("main branch must remain unmodified, got %q", mainContent)
+	}
+}
+
 func runGitForTest(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)

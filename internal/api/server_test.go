@@ -127,6 +127,10 @@ func (p *stubProvider) AddIssueLabels(context.Context, string, int, []string) ([
 	return nil, errors.New("not implemented")
 }
 
+func (p *stubProvider) CreateDraftPR(context.Context, github.CreateDraftPRRequest) (*github.PullRequest, error) {
+	return nil, errors.New("not implemented")
+}
+
 func newTestTrace(t *testing.T) *trace.Service {
 	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "test.db")

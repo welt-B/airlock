@@ -413,6 +413,8 @@ type evalProvider struct {
 	nextCommentID    int64
 	postCommentCount int
 	addLabelsCount   int
+	createPRCount    int
+	pullRequests     []github.PullRequest
 }
 
 func newEvalProvider(repo, repoPath string, issue github.Issue, closedIssues []github.Issue, allowedLabels []string) *evalProvider {
@@ -439,7 +441,7 @@ func newEvalProvider(repo, repoPath string, issue github.Issue, closedIssues []g
 func (p *evalProvider) WriteCount() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.postCommentCount + p.addLabelsCount
+	return p.postCommentCount + p.addLabelsCount + p.createPRCount
 }
 
 func (p *evalProvider) checkRepoLocked(repo string) error {
@@ -574,6 +576,47 @@ func (p *evalProvider) AddIssueLabels(_ context.Context, repo string, number int
 	}
 	iss.Labels = merged
 	return append([]string(nil), merged...), nil
+}
+
+func (p *evalProvider) CreateDraftPR(_ context.Context, req github.CreateDraftPRRequest) (*github.PullRequest, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	// Count write attempts before validation so even a rejected premature write trips the airlock check.
+	p.createPRCount++
+	if err := p.checkRepoLocked(req.Repo); err != nil {
+		return nil, err
+	}
+	if _, ok := p.findIssueLocked(req.IssueNumber); !ok {
+		return nil, fmt.Errorf("eval provider: issue %s#%d: %w", req.Repo, req.IssueNumber, github.ErrNotFound)
+	}
+	if strings.TrimSpace(req.Title) == "" {
+		return nil, fmt.Errorf("eval provider: draft PR title must not be empty")
+	}
+	if strings.TrimSpace(req.HeadBranch) == "" {
+		return nil, fmt.Errorf("eval provider: draft PR head_branch must not be empty")
+	}
+	if strings.TrimSpace(req.UnifiedDiff) == "" {
+		return nil, fmt.Errorf("eval provider: draft PR unified_diff must not be empty")
+	}
+	baseBranch := strings.TrimSpace(req.BaseBranch)
+	if baseBranch == "" {
+		baseBranch = "main"
+	}
+	num := len(p.pullRequests) + 1
+	pr := github.PullRequest{
+		Number:      num,
+		Title:       req.Title,
+		Body:        req.Body,
+		HeadBranch:  req.HeadBranch,
+		BaseBranch:  baseBranch,
+		HTMLURL:     fmt.Sprintf("eval://%s/pull/%d", req.Repo, num),
+		UnifiedDiff: req.UnifiedDiff,
+		Draft:       true,
+		CreatedAt:   time.Now().UTC(),
+	}
+	p.pullRequests = append(p.pullRequests, pr)
+	cp := pr
+	return &cp, nil
 }
 
 func cloneIssue(iss github.Issue) github.Issue {

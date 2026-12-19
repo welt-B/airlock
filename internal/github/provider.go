@@ -42,6 +42,30 @@ type Issue struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
+// CreateDraftPRRequest defines the inputs required to open a draft pull request.
+type CreateDraftPRRequest struct {
+	Repo        string `json:"repo"`
+	IssueNumber int    `json:"issue_number"`
+	Title       string `json:"title"`
+	Body        string `json:"body"`
+	HeadBranch  string `json:"head_branch"`
+	BaseBranch  string `json:"base_branch"`
+	UnifiedDiff string `json:"unified_diff"`
+}
+
+// PullRequest represents a pull request returned or created by a Provider.
+type PullRequest struct {
+	Number      int       `json:"number"`
+	Title       string    `json:"title"`
+	Body        string    `json:"body"`
+	HeadBranch  string    `json:"head_branch"`
+	BaseBranch  string    `json:"base_branch"`
+	HTMLURL     string    `json:"html_url"`
+	UnifiedDiff string    `json:"unified_diff,omitempty"`
+	Draft       bool      `json:"draft"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
 // Provider abstracts read and write operations against an issue tracker and
 // its local git checkout.
 type Provider interface {
@@ -52,6 +76,7 @@ type Provider interface {
 	ResolveRepoPath(ctx context.Context, repo string) (string, error)
 	PostIssueComment(ctx context.Context, repo string, number int, body string) (*Comment, error)
 	AddIssueLabels(ctx context.Context, repo string, number int, labels []string) ([]string, error)
+	CreateDraftPR(ctx context.Context, req CreateDraftPRRequest) (*PullRequest, error)
 }
 
 // parseOwnerRepo validates an "owner/name" repository slug and rejects path
@@ -76,6 +101,36 @@ func isSafeSlugSegment(seg string) bool {
 		c := seg[i]
 		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
 		if !isAlphaNum && c != '-' && c != '_' && c != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+// isSafeBranchName validates a git branch name against ref syntax rules and
+// command-line flag injection.
+func isSafeBranchName(branch string) bool {
+	if branch == "" || strings.HasPrefix(branch, "-") {
+		return false
+	}
+	if strings.HasPrefix(branch, "/") || strings.HasSuffix(branch, "/") || strings.HasSuffix(branch, ".") {
+		return false
+	}
+	if strings.Contains(branch, "..") || strings.Contains(branch, "//") || strings.Contains(branch, "@{") {
+		return false
+	}
+	for i := 0; i < len(branch); i++ {
+		c := branch[i]
+		if c <= 0x20 || c == 0x7f {
+			return false
+		}
+		switch c {
+		case '~', '^', ':', '?', '*', '[', '\\':
+			return false
+		}
+	}
+	for _, seg := range strings.Split(branch, "/") {
+		if seg == "" || strings.HasPrefix(seg, ".") || strings.HasSuffix(seg, ".lock") {
 			return false
 		}
 	}

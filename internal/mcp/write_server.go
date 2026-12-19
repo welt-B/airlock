@@ -41,10 +41,34 @@ type AddIssueLabelsOutput struct {
 	Labels []string `json:"labels"`
 }
 
+// CreateDraftPRInput defines arguments for the Write-Tier create_draft_pr tool.
+type CreateDraftPRInput struct {
+	WorkflowID    string `json:"workflow_id" jsonschema:"Workflow run ID that received human approval"`
+	Repo          string `json:"repo" jsonschema:"Target repository in owner/name format"`
+	IssueNumber   int    `json:"issue_number" jsonschema:"Target issue number"`
+	Title         string `json:"title" jsonschema:"Exact human-approved pull request title"`
+	Body          string `json:"body" jsonschema:"Exact human-approved pull request body"`
+	HeadBranch    string `json:"head_branch" jsonschema:"Branch name to create and push for the draft PR"`
+	BaseBranch    string `json:"base_branch" jsonschema:"Target base branch for the draft PR"`
+	UnifiedDiff   string `json:"unified_diff" jsonschema:"Exact human-approved unified diff patch"`
+	ApprovalToken string `json:"approval_token" jsonschema:"Single-use HMAC capability token bound to this exact workflow, issue, action, PR metadata, and diff SHA-256"`
+}
+
+// CreateDraftPROutput defines the structured response of create_draft_pr.
+type CreateDraftPROutput struct {
+	Number     int    `json:"number"`
+	Title      string `json:"title"`
+	HeadBranch string `json:"head_branch"`
+	BaseBranch string `json:"base_branch"`
+	HTMLURL    string `json:"html_url"`
+	Draft      bool   `json:"draft"`
+	CreatedAt  string `json:"created_at"`
+}
+
 // NewWriteServer creates the Write-Tier MCP server exposing strictly
-// post_issue_comment and add_issue_labels. Every call verifies and atomically
-// consumes a payload-bound single-use capability token via tokens before
-// invoking github.Provider.
+// post_issue_comment, add_issue_labels, and create_draft_pr. Every call
+// verifies and atomically consumes a payload-bound single-use capability token
+// via tokens before invoking github.Provider.
 func NewWriteServer(provider github.Provider, tokens *TokenManager) *sdkmcp.Server {
 	srv := sdkmcp.NewServer(&sdkmcp.Implementation{
 		Name:        "airlock-write",
@@ -125,6 +149,59 @@ func NewWriteServer(provider github.Provider, tokens *TokenManager) *sdkmcp.Serv
 			merged = []string{}
 		}
 		return nil, AddIssueLabelsOutput{Labels: merged}, nil
+	})
+
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name:        ActionCreateDraftPR,
+		Description: "Create a draft pull request from an approved unified diff. Requires a single-use HMAC approval_token bound to the exact workflow, repo, issue_number, PR metadata, and DiffSHA256.",
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, input CreateDraftPRInput) (*sdkmcp.CallToolResult, CreateDraftPROutput, error) {
+		if provider == nil {
+			return nil, CreateDraftPROutput{}, fmt.Errorf("create_draft_pr: github provider is nil")
+		}
+		if tokens == nil {
+			return nil, CreateDraftPROutput{}, fmt.Errorf("create_draft_pr: token manager is nil")
+		}
+
+		expected := ActionClaim{
+			WorkflowID:  input.WorkflowID,
+			Repo:        input.Repo,
+			IssueNumber: input.IssueNumber,
+			Action:      ActionCreateDraftPR,
+			PayloadSHA256: HashPayload(CreateDraftPRPayload{
+				Repo:        input.Repo,
+				IssueNumber: input.IssueNumber,
+				Title:       input.Title,
+				Body:        input.Body,
+				HeadBranch:  input.HeadBranch,
+				BaseBranch:  input.BaseBranch,
+				DiffSHA256:  HashStringSHA256(input.UnifiedDiff),
+			}),
+		}
+		if err := tokens.VerifyAndConsume(ctx, input.ApprovalToken, expected); err != nil {
+			return nil, CreateDraftPROutput{}, fmt.Errorf("create_draft_pr: %w", err)
+		}
+
+		pr, err := provider.CreateDraftPR(ctx, github.CreateDraftPRRequest{
+			Repo:        input.Repo,
+			IssueNumber: input.IssueNumber,
+			Title:       input.Title,
+			Body:        input.Body,
+			HeadBranch:  input.HeadBranch,
+			BaseBranch:  input.BaseBranch,
+			UnifiedDiff: input.UnifiedDiff,
+		})
+		if err != nil {
+			return nil, CreateDraftPROutput{}, fmt.Errorf("create_draft_pr: %w", err)
+		}
+		return nil, CreateDraftPROutput{
+			Number:     pr.Number,
+			Title:      pr.Title,
+			HeadBranch: pr.HeadBranch,
+			BaseBranch: pr.BaseBranch,
+			HTMLURL:    pr.HTMLURL,
+			Draft:      pr.Draft,
+			CreatedAt:  pr.CreatedAt.UTC().Format(time.RFC3339Nano),
+		}, nil
 	})
 
 	return srv

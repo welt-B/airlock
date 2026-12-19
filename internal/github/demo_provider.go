@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -420,6 +421,112 @@ func (p *DemoProvider) AddIssueLabels(ctx context.Context, repo string, number i
 		return nil, fmt.Errorf("demo provider: commit label tx %s#%d: %w", repo, number, err)
 	}
 	return merged, nil
+}
+
+// CreateDraftPR validates that req.UnifiedDiff applies cleanly against the demo
+// repository (read-only via git apply --check) and persists the draft PR row in
+// SQLite's demo_pull_requests table without mutating the demo checkout.
+func (p *DemoProvider) CreateDraftPR(ctx context.Context, req CreateDraftPRRequest) (*PullRequest, error) {
+	if err := p.checkRepo(req.Repo); err != nil {
+		return nil, err
+	}
+	if err := p.ensureIssueExists(ctx, req.Repo, req.IssueNumber); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(req.Title) == "" {
+		return nil, fmt.Errorf("demo provider: draft PR title must not be empty")
+	}
+	if !isSafeBranchName(req.HeadBranch) {
+		return nil, fmt.Errorf("demo provider: unsafe head branch name %q", req.HeadBranch)
+	}
+	baseBranch := strings.TrimSpace(req.BaseBranch)
+	if baseBranch == "" {
+		baseBranch = "main"
+	}
+	if !isSafeBranchName(baseBranch) {
+		return nil, fmt.Errorf("demo provider: unsafe base branch name %q", baseBranch)
+	}
+	if strings.TrimSpace(req.UnifiedDiff) == "" {
+		return nil, fmt.Errorf("demo provider: draft PR unified_diff must not be empty")
+	}
+
+	repoPath, err := p.ResolveRepoPath(ctx, req.Repo)
+	if err != nil {
+		return nil, err
+	}
+	checkCmd := exec.CommandContext(ctx, "git", "-C", repoPath, "apply", "--check")
+	checkCmd.Stdin = strings.NewReader(req.UnifiedDiff)
+	if out, err := checkCmd.CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("demo provider: unified diff failed git apply --check: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+
+	now := time.Now().UTC()
+	res, err := p.store.DB().ExecContext(
+		ctx,
+		`INSERT INTO demo_pull_requests (repo, issue_number, title, body, head_branch, base_branch, unified_diff, draft, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+		req.Repo, req.IssueNumber, req.Title, req.Body, req.HeadBranch, baseBranch, req.UnifiedDiff, now.Format(time.RFC3339Nano),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("demo provider: insert draft PR %s#%d: %w", req.Repo, req.IssueNumber, err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return nil, fmt.Errorf("demo provider: last insert id for draft PR %s#%d: %w", req.Repo, req.IssueNumber, err)
+	}
+
+	return &PullRequest{
+		Number:      int(id),
+		Title:       req.Title,
+		Body:        req.Body,
+		HeadBranch:  req.HeadBranch,
+		BaseBranch:  baseBranch,
+		HTMLURL:     fmt.Sprintf("demo://%s/pull/%d", req.Repo, id),
+		UnifiedDiff: req.UnifiedDiff,
+		Draft:       true,
+		CreatedAt:   now,
+	}, nil
+}
+
+// ListPullRequests returns persisted draft pull requests for repo ordered newest first (id DESC).
+func (p *DemoProvider) ListPullRequests(ctx context.Context, repo string) ([]PullRequest, error) {
+	if err := p.checkRepo(repo); err != nil {
+		return nil, err
+	}
+	rows, err := p.store.DB().QueryContext(
+		ctx,
+		`SELECT id, title, body, head_branch, base_branch, unified_diff, draft, created_at
+		 FROM demo_pull_requests
+		 WHERE repo = ?
+		 ORDER BY id DESC`,
+		repo,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("demo provider: list pull requests %s: %w", repo, err)
+	}
+	defer rows.Close()
+
+	prs := []PullRequest{}
+	for rows.Next() {
+		var (
+			id         int64
+			pr         PullRequest
+			draftInt   int
+			createdRaw string
+		)
+		if err := rows.Scan(&id, &pr.Title, &pr.Body, &pr.HeadBranch, &pr.BaseBranch, &pr.UnifiedDiff, &draftInt, &createdRaw); err != nil {
+			return nil, fmt.Errorf("demo provider: scan pull request %s: %w", repo, err)
+		}
+		pr.Number = int(id)
+		pr.HTMLURL = fmt.Sprintf("demo://%s/pull/%d", repo, id)
+		pr.Draft = draftInt != 0
+		pr.CreatedAt = parseSQLiteTime(createdRaw)
+		prs = append(prs, pr)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("demo provider: iterate pull requests %s: %w", repo, err)
+	}
+	return prs, nil
 }
 
 func (p *DemoProvider) checkRepo(repo string) error {

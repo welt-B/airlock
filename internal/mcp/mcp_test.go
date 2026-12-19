@@ -517,7 +517,7 @@ func TestWriteServer_RequiresValidToken(t *testing.T) {
 	}
 	defer func() { _ = session.Close() }()
 
-	// Write server must expose ONLY the 2 write tools.
+	// Write server must expose ONLY the 3 write tools.
 	listRes, err := session.ListTools(ctx, nil)
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
@@ -527,7 +527,7 @@ func TestWriteServer_RequiresValidToken(t *testing.T) {
 		gotTools = append(gotTools, tool.Name)
 	}
 	sort.Strings(gotTools)
-	wantTools := []string{"add_issue_labels", "post_issue_comment"}
+	wantTools := []string{"add_issue_labels", "create_draft_pr", "post_issue_comment"}
 	if !reflect.DeepEqual(gotTools, wantTools) {
 		t.Fatalf("write server tools mismatch: got %v, want %v", gotTools, wantTools)
 	}
@@ -771,8 +771,8 @@ func TestStreamableHTTPHandlers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("write HTTP ListTools: %v", err)
 	}
-	if len(writeTools.Tools) != 2 {
-		t.Fatalf("expected 2 write tools over HTTP, got %d", len(writeTools.Tools))
+	if len(writeTools.Tools) != 3 {
+		t.Fatalf("expected 3 write tools over HTTP, got %d", len(writeTools.Tools))
 	}
 
 	// Nil server returns 400 Bad Request without panicking.
@@ -787,6 +787,201 @@ func TestStreamableHTTPHandlers(t *testing.T) {
 	}
 }
 
+func TestWriteServer_CreateDraftPRBindsDiffSHA256AndSingleUseNonce(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	repoPath, _ := setupTempGitRepo(t)
+	provider := newTestDemoProviderWithRepo(t, st, repoPath)
+	tm := NewTokenManager(st, []byte("draft-pr-secret-32-bytes-long!!!"))
+
+	// 1. Read-Tier MCP server must STILL expose strictly the 5 read-only tools.
+	readSrv := NewReadServer("demo/ordergate", repoPath, rag.NewEngine(st, nil))
+	readSession, err := ConnectInMemory(ctx, readSrv)
+	if err != nil {
+		t.Fatalf("ConnectInMemory read: %v", err)
+	}
+	defer func() { _ = readSession.Close() }()
+
+	readToolsRes, err := readSession.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("read ListTools: %v", err)
+	}
+	gotReadTools := make([]string, 0, len(readToolsRes.Tools))
+	for _, tool := range readToolsRes.Tools {
+		gotReadTools = append(gotReadTools, tool.Name)
+	}
+	sort.Strings(gotReadTools)
+	wantReadTools := []string{"git_log", "git_show", "read_file", "search_code", "search_knowledge_base"}
+	if !reflect.DeepEqual(gotReadTools, wantReadTools) {
+		t.Fatalf("read server tools mismatch: got %v, want %v", gotReadTools, wantReadTools)
+	}
+	readCallRes, err := readSession.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name: ActionCreateDraftPR,
+		Arguments: map[string]any{
+			"workflow_id": "wf-pr-1",
+			"repo":        "demo/ordergate",
+		},
+	})
+	if err == nil && (readCallRes == nil || !readCallRes.IsError) {
+		t.Fatalf("expected calling %s on read server to fail", ActionCreateDraftPR)
+	}
+
+	// Build a valid unified diff against docs/runbook.md in repoPath.
+	runbookPath := filepath.Join(repoPath, "docs", "runbook.md")
+	origRunbook, err := os.ReadFile(runbookPath)
+	if err != nil {
+		t.Fatalf("read runbook.md: %v", err)
+	}
+	if err := os.WriteFile(runbookPath, append(origRunbook, []byte("Extra note.\n")...), 0o600); err != nil {
+		t.Fatalf("edit runbook.md: %v", err)
+	}
+	validDiff := runGitTest(t, repoPath, "diff", "--", "docs/runbook.md")
+	runGitTest(t, repoPath, "checkout", "--", "docs/runbook.md")
+
+	writeSrv := NewWriteServer(provider, tm)
+	writeSession, err := ConnectInMemory(ctx, writeSrv)
+	if err != nil {
+		t.Fatalf("ConnectInMemory write: %v", err)
+	}
+	defer func() { _ = writeSession.Close() }()
+
+	prClaim := ActionClaim{
+		WorkflowID:  "wf-pr-1",
+		Repo:        "demo/ordergate",
+		IssueNumber: 1,
+		Action:      ActionCreateDraftPR,
+		PayloadSHA256: HashPayload(CreateDraftPRPayload{
+			Repo:        "demo/ordergate",
+			IssueNumber: 1,
+			Title:       "Update cache runbook",
+			Body:        "Fixes #1",
+			HeadBranch:  "airlock/fix-issue-1",
+			BaseBranch:  "main",
+			DiffSHA256:  HashStringSHA256(validDiff),
+		}),
+	}
+	prToken, err := tm.Mint(ctx, prClaim, time.Minute)
+	if err != nil {
+		t.Fatalf("Mint PR token: %v", err)
+	}
+
+	// 2. Tampering with unified_diff by 1 character fails DiffSHA256 check WITHOUT burning the token.
+	tamperedDiff := strings.Replace(validDiff, "Extra note.", "Extra note!", 1)
+	if tamperedDiff == validDiff {
+		t.Fatalf("failed to construct 1-character tampered diff")
+	}
+	res, err := writeSession.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name: ActionCreateDraftPR,
+		Arguments: map[string]any{
+			"workflow_id":    "wf-pr-1",
+			"repo":           "demo/ordergate",
+			"issue_number":   1,
+			"title":          "Update cache runbook",
+			"body":           "Fixes #1",
+			"head_branch":    "airlock/fix-issue-1",
+			"base_branch":    "main",
+			"unified_diff":   tamperedDiff,
+			"approval_token": prToken,
+		},
+	})
+	if err == nil && !res.IsError {
+		t.Fatalf("expected 1-char tampered diff to be rejected")
+	}
+	if err == nil && !strings.Contains(toolText(res), "claim mismatch") {
+		t.Fatalf("expected claim mismatch error, got %q", toolText(res))
+	}
+
+	// Tampering with metadata (title) also fails without burning the token.
+	res, err = writeSession.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name: ActionCreateDraftPR,
+		Arguments: map[string]any{
+			"workflow_id":    "wf-pr-1",
+			"repo":           "demo/ordergate",
+			"issue_number":   1,
+			"title":          "Update cache runbook (tampered)",
+			"body":           "Fixes #1",
+			"head_branch":    "airlock/fix-issue-1",
+			"base_branch":    "main",
+			"unified_diff":   validDiff,
+			"approval_token": prToken,
+		},
+	})
+	if err == nil && !res.IsError {
+		t.Fatalf("expected tampered title to be rejected")
+	}
+
+	prs, err := provider.ListPullRequests(ctx, "demo/ordergate")
+	if err != nil {
+		t.Fatalf("ListPullRequests after rejections: %v", err)
+	}
+	if len(prs) != 0 {
+		t.Fatalf("expected 0 PRs after rejected calls, got %d", len(prs))
+	}
+
+	// 3. Exact approved payload & diff succeeds once (proving rejected calls did not burn token).
+	res, err = writeSession.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name: ActionCreateDraftPR,
+		Arguments: map[string]any{
+			"workflow_id":    "wf-pr-1",
+			"repo":           "demo/ordergate",
+			"issue_number":   1,
+			"title":          "Update cache runbook",
+			"body":           "Fixes #1",
+			"head_branch":    "airlock/fix-issue-1",
+			"base_branch":    "main",
+			"unified_diff":   validDiff,
+			"approval_token": prToken,
+		},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("expected exact approved create_draft_pr to succeed, err=%v res=%s", err, toolText(res))
+	}
+	var out CreateDraftPROutput
+	if err := json.Unmarshal([]byte(toolText(res)), &out); err != nil {
+		t.Fatalf("decode create_draft_pr output: %v raw=%s", err, toolText(res))
+	}
+	if out.Number != 1 || !out.Draft || out.HeadBranch != "airlock/fix-issue-1" || out.BaseBranch != "main" || out.HTMLURL != "demo://demo/ordergate/pull/1" {
+		t.Fatalf("unexpected CreateDraftPROutput: %+v", out)
+	}
+
+	prs, err = provider.ListPullRequests(ctx, "demo/ordergate")
+	if err != nil {
+		t.Fatalf("ListPullRequests after success: %v", err)
+	}
+	if len(prs) != 1 || !prs[0].Draft {
+		t.Fatalf("expected 1 persisted draft PR, got %+v", prs)
+	}
+
+	// 4. Replaying the same valid token must fail with nonce already consumed.
+	res, err = writeSession.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name: ActionCreateDraftPR,
+		Arguments: map[string]any{
+			"workflow_id":    "wf-pr-1",
+			"repo":           "demo/ordergate",
+			"issue_number":   1,
+			"title":          "Update cache runbook",
+			"body":           "Fixes #1",
+			"head_branch":    "airlock/fix-issue-1",
+			"base_branch":    "main",
+			"unified_diff":   validDiff,
+			"approval_token": prToken,
+		},
+	})
+	if err == nil && !res.IsError {
+		t.Fatalf("expected replayed create_draft_pr token to fail")
+	}
+	if err == nil && !strings.Contains(toolText(res), "nonce already consumed") {
+		t.Fatalf("expected nonce already consumed message, got %q", toolText(res))
+	}
+	prs, err = provider.ListPullRequests(ctx, "demo/ordergate")
+	if err != nil {
+		t.Fatalf("ListPullRequests after replay: %v", err)
+	}
+	if len(prs) != 1 {
+		t.Fatalf("expected still 1 PR after replay, got %d", len(prs))
+	}
+}
+
 func openTestStore(t *testing.T) *store.Store {
 	t.Helper()
 	st, err := store.Open(":memory:")
@@ -798,6 +993,11 @@ func openTestStore(t *testing.T) *store.Store {
 }
 
 func newTestDemoProvider(t *testing.T, st *store.Store) *github.DemoProvider {
+	t.Helper()
+	return newTestDemoProviderWithRepo(t, st, "")
+}
+
+func newTestDemoProviderWithRepo(t *testing.T, st *store.Store, runtimeRepoDir string) *github.DemoProvider {
 	t.Helper()
 	seed := map[string]any{
 		"repo":   "demo/ordergate",
@@ -821,7 +1021,7 @@ func newTestDemoProvider(t *testing.T, st *store.Store) *github.DemoProvider {
 	if err := os.WriteFile(seedPath, raw, 0o600); err != nil {
 		t.Fatalf("write seed: %v", err)
 	}
-	provider, err := github.NewDemoProvider(st, seedPath, "", "")
+	provider, err := github.NewDemoProvider(st, seedPath, "", runtimeRepoDir)
 	if err != nil {
 		t.Fatalf("NewDemoProvider: %v", err)
 	}
