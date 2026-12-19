@@ -1,0 +1,14 @@
+.airlock/
+.cache/
+bin/
+*.db
+*.db-wal
+*.db-shm
+*.exe
+.env
+__pycache__/
+.pytest_cache/
+eval/reports/run_*.json
+.idea/
+.vscode/
+.cursor/
