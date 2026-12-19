@@ -1,11 +1,15 @@
 # Airlock
 
+[![CI](https://github.com/welt-B/airlock/actions/workflows/ci.yml/badge.svg)](https://github.com/welt-B/airlock/actions/workflows/ci.yml)
+![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
 **Durable, human-in-the-loop GitHub issue triage and sandboxed code fixing built in pure Go (`CGO_ENABLED=0`) on Temporal, MCP, Hybrid SQLite RAG, `--network=none` Docker sandboxes, and a Python offline evaluation harness.**
 
 Airlock lets an autonomous agent *investigate* repository issues—searching docs, closed issues, source code, and git history—and *generate and test* minimal code fixes inside an isolated sandbox, while sealing every external *write* (`post_issue_comment`, `add_issue_labels`, `create_draft_pr`) behind a durable Temporal Signal gate and a physically separated Write-Tier MCP server enforced by single-use, payload-bound HMAC-SHA256 capability tokens.
 
 > **Milestone 1 & Milestone 2 Status:** Complete & runnable offline in 60 seconds with zero API keys (`AIRLOCK_MODE=demo`, optionally `ENABLE_CODE_FIX=true` or `--enable-code-fix`).  
-> **Latest Benchmark:** [eval/reports/latest.md](eval/reports/latest.md)
+> **Latest Benchmarks:** [eval/reports/latest.md](eval/reports/latest.md) (offline deterministic) · [eval/reports/live_latest.md](eval/reports/live_latest.md) (live `gpt-6.3-astra` + Docker + Judge)
 
 ---
 
