@@ -88,8 +88,9 @@ func TestApplyEdits_RejectsTraversalGitGoModAndAmbiguousMatches(t *testing.T) {
 	hasDirSymlink := os.Symlink(outsideDir, symlinkDir) == nil
 
 	rejectCases := []struct {
-		name  string
-		edits []FileEdit
+		name          string
+		edits         []FileEdit
+		wantErrSubstr string
 	}{
 		{
 			name:  "empty_edits",
@@ -144,6 +145,36 @@ func TestApplyEdits_RejectsTraversalGitGoModAndAmbiguousMatches(t *testing.T) {
 			edits: []FileEdit{{Path: "go.sum", Operation: EditOpReplace, Search: "abc=", Replace: "xyz="}},
 		},
 		{
+			name:          "ntfs_go_mod_trailing_dot",
+			edits:         []FileEdit{{Path: "go.mod.", Operation: EditOpReplace, Search: "1.26", Replace: "1.25"}},
+			wantErrSubstr: "trailing dot or space",
+		},
+		{
+			name:          "ntfs_go_mod_trailing_space",
+			edits:         []FileEdit{{Path: "go.mod ", Operation: EditOpReplace, Search: "1.26", Replace: "1.25"}},
+			wantErrSubstr: "trailing dot or space",
+		},
+		{
+			name:          "ntfs_go_sum_trailing_dot",
+			edits:         []FileEdit{{Path: "go.sum.", Operation: EditOpReplace, Search: "abc=", Replace: "xyz="}},
+			wantErrSubstr: "trailing dot or space",
+		},
+		{
+			name:          "ntfs_go_mod_ads",
+			edits:         []FileEdit{{Path: "go.mod::$DATA", Operation: EditOpReplace, Search: "1.26", Replace: "1.25"}},
+			wantErrSubstr: "colon is forbidden",
+		},
+		{
+			name:          "ntfs_file_ads",
+			edits:         []FileEdit{{Path: "pkg/a.go:stream", Operation: EditOpCreate, Replace: "hidden"}},
+			wantErrSubstr: "colon is forbidden",
+		},
+		{
+			name:          "ntfs_git_trailing_dot",
+			edits:         []FileEdit{{Path: ".git./config", Operation: EditOpCreate, Replace: "evil"}},
+			wantErrSubstr: "trailing dot or space",
+		},
+		{
 			name:  "create_existing_file",
 			edits: []FileEdit{{Path: "pkg/cache/ttl.go", Operation: EditOpCreate, Replace: "overwrite"}},
 		},
@@ -178,8 +209,9 @@ func TestApplyEdits_RejectsTraversalGitGoModAndAmbiguousMatches(t *testing.T) {
 
 	if hasFileSymlink {
 		rejectCases = append(rejectCases, struct {
-			name  string
-			edits []FileEdit
+			name          string
+			edits         []FileEdit
+			wantErrSubstr string
 		}{
 			name:  "symlink_file_replace",
 			edits: []FileEdit{{Path: "link.go", Operation: EditOpReplace, Search: "const x = 1", Replace: "const x = 2"}},
@@ -187,8 +219,9 @@ func TestApplyEdits_RejectsTraversalGitGoModAndAmbiguousMatches(t *testing.T) {
 	}
 	if hasDirSymlink {
 		rejectCases = append(rejectCases, struct {
-			name  string
-			edits []FileEdit
+			name          string
+			edits         []FileEdit
+			wantErrSubstr string
 		}{
 			name:  "symlink_dir_create",
 			edits: []FileEdit{{Path: "linked_dir/evil.go", Operation: EditOpCreate, Replace: "package evil\n"}},
@@ -197,8 +230,12 @@ func TestApplyEdits_RejectsTraversalGitGoModAndAmbiguousMatches(t *testing.T) {
 
 	for _, tc := range rejectCases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := ws.ApplyEdits(tc.edits); err == nil {
+			_, err := ws.ApplyEdits(tc.edits)
+			if err == nil {
 				t.Fatalf("expected ApplyEdits to reject %s, but it succeeded", tc.name)
+			}
+			if tc.wantErrSubstr != "" && !strings.Contains(err.Error(), tc.wantErrSubstr) {
+				t.Fatalf("ApplyEdits(%s) error = %q, want substring %q", tc.name, err.Error(), tc.wantErrSubstr)
 			}
 		})
 	}

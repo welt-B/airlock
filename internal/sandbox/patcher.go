@@ -161,7 +161,12 @@ func resolveSafeWorkspacePath(realRoot, rawPath, op string) (string, string, err
 	if strings.ContainsRune(rawPath, 0) {
 		return "", "", fmt.Errorf("path contains NUL byte")
 	}
-	if filepath.IsAbs(rawPath) || strings.HasPrefix(rawPath, "/") || strings.HasPrefix(rawPath, `\`) || isWindowsDrivePath(rawPath) {
+	// Reject ':' anywhere to block both Windows drive prefixes (C:...) and NTFS
+	// alternate data streams (e.g., go.mod::$DATA, pkg/a.go:stream).
+	if strings.ContainsRune(rawPath, ':') {
+		return "", "", fmt.Errorf("path %q containing colon is forbidden", rawPath)
+	}
+	if filepath.IsAbs(rawPath) || strings.HasPrefix(rawPath, "/") || strings.HasPrefix(rawPath, `\`) {
 		return "", "", fmt.Errorf("absolute path %q is forbidden", rawPath)
 	}
 
@@ -175,7 +180,13 @@ func resolveSafeWorkspacePath(realRoot, rawPath, op string) (string, string, err
 		if seg == ".." {
 			return "", "", fmt.Errorf("path traversal %q is forbidden", rawPath)
 		}
-		if strings.EqualFold(seg, ".git") {
+		// Reject trailing dots or spaces (other than ".") because Win32/NTFS
+		// strips them during path normalization, allowing aliases like go.mod.
+		// or .git. to bypass protected-name checks.
+		if seg != "" && seg != "." && (strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ")) {
+			return "", "", fmt.Errorf("trailing dot or space in path %q is forbidden", rawPath)
+		}
+		if strings.EqualFold(strings.TrimRight(seg, ". "), ".git") {
 			return "", "", fmt.Errorf(".git path %q is protected", rawPath)
 		}
 	}
@@ -185,7 +196,7 @@ func resolveSafeWorkspacePath(realRoot, rawPath, op string) (string, string, err
 		return "", "", fmt.Errorf("path %q escapes workspace root", rawPath)
 	}
 
-	base := path.Base(cleaned)
+	base := strings.TrimRight(path.Base(cleaned), ". ")
 	if strings.EqualFold(base, "go.mod") || strings.EqualFold(base, "go.sum") {
 		return "", "", fmt.Errorf("dependency manifest %q is protected", cleaned)
 	}
@@ -228,14 +239,6 @@ func resolveSafeWorkspacePath(realRoot, rawPath, op string) (string, string, err
 	}
 
 	return candidate, cleaned, nil
-}
-
-func isWindowsDrivePath(p string) bool {
-	if len(p) < 2 || p[1] != ':' {
-		return false
-	}
-	c := p[0]
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
 func isStrictlyWithinRoot(root, target string) bool {
