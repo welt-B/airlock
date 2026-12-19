@@ -15,6 +15,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import tempfile
 from pathlib import Path
@@ -26,6 +27,7 @@ DEFAULT_DOCKER_IMAGE = "golang:1.26-alpine"
 DEFAULT_TIMEOUT_SECONDS = 60
 DOCKER_PROBE_TIMEOUT_SECONDS = 2
 DOCKER_KILL_TIMEOUT_SECONDS = 5
+POST_KILL_TIMEOUT_SECONDS = 5
 MAX_OUTPUT_BYTES = 32 * 1024
 
 _ALLOWED_LOCAL_ENV_KEYS = frozenset(
@@ -188,8 +190,13 @@ def _kill_process_tree(pid: int) -> None:
                 capture_output=True,
                 timeout=DOCKER_KILL_TIMEOUT_SECONDS,
             )
-            return
         except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+            pass
+        return
+    if hasattr(os, "killpg"):
+        try:
+            os.killpg(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+        except (ProcessLookupError, OSError):
             pass
 
 
@@ -208,14 +215,31 @@ def _run_local_go_test(work_dir: Path, cache_root: Path, timeout_seconds: int) -
         text=True,
         encoding="utf-8",
         errors="replace",
+        start_new_session=(os.name != "nt"),
     )
     try:
         output, _ = proc.communicate(timeout=timeout_seconds)
         return proc.returncode == 0, _truncate_output(output or "")
     except subprocess.TimeoutExpired as exc:
         _kill_process_tree(proc.pid)
-        proc.kill()
-        partial, _ = proc.communicate()
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            partial, _ = proc.communicate(timeout=POST_KILL_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            partial = ""
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            try:
+                proc.wait(timeout=1)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
         text = (exc.output or "") + (partial or "")
         return False, _truncate_output(f"go test timed out after {timeout_seconds}s\n{text}")
 

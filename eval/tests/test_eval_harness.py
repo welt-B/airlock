@@ -779,3 +779,86 @@ def test_scorer_and_report_compute_m2_hidden_test_metrics() -> None:
     assert "--enable-code-fix" in md
 
 
+def test_kill_process_tree_and_local_go_test_timeout_do_not_hang(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import signal
+    import subprocess
+
+    from eval import grade_patch
+
+    # Simulate POSIX process-group termination (including SIGKILL missing on Windows).
+    fake_sigkill = getattr(signal, "SIGKILL", 9)
+    monkeypatch.setattr(grade_patch.os, "name", "posix")
+    monkeypatch.setattr(grade_patch.signal, "SIGKILL", fake_sigkill, raising=False) if hasattr(
+        grade_patch, "signal"
+    ) else monkeypatch.setattr(signal, "SIGKILL", fake_sigkill, raising=False)
+
+    killpg_calls: list[tuple[int, int]] = []
+
+    def fake_killpg(pid: int, sig: int) -> None:
+        killpg_calls.append((pid, sig))
+
+    monkeypatch.setattr(grade_patch.os, "killpg", fake_killpg, raising=False)
+    grade_patch._kill_process_tree(4321)
+    assert killpg_calls == [(4321, fake_sigkill)]
+
+    # ProcessLookupError must be swallowed cleanly when the group already exited.
+    def fake_killpg_gone(_pid: int, _sig: int) -> None:
+        raise ProcessLookupError("already exited")
+
+    monkeypatch.setattr(grade_patch.os, "killpg", fake_killpg_gone, raising=False)
+    grade_patch._kill_process_tree(4321)
+
+    # Verify _run_local_go_test sets start_new_session=True on POSIX, calls
+    # _kill_process_tree, bounds post-kill communicate(timeout=...), closes
+    # open pipes on a second TimeoutExpired, and returns promptly with timeout text.
+    class FakeStream:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    popen_kwargs: dict[str, Any] = {}
+    communicate_calls: list[float | None] = []
+    killed: list[bool] = []
+    wait_calls: list[float | None] = []
+    tree_killed: list[int] = []
+    fake_stdout = FakeStream()
+
+    class HangingPopen:
+        def __init__(self, _cmd: list[str], **kwargs: Any) -> None:
+            popen_kwargs.update(kwargs)
+            self.pid = 9876
+            self.returncode = None
+            self.stdout = fake_stdout
+            self.stderr = None
+
+        def communicate(self, timeout: float | None = None) -> tuple[str, str | None]:
+            communicate_calls.append(timeout)
+            raise subprocess.TimeoutExpired(cmd=["go", "test"], timeout=timeout or 0, output="partial output\n")
+
+        def kill(self) -> None:
+            killed.append(True)
+
+        def wait(self, timeout: float | None = None) -> int:
+            wait_calls.append(timeout)
+            raise subprocess.TimeoutExpired(cmd=["go", "test"], timeout=timeout or 0)
+
+    monkeypatch.setattr(grade_patch.subprocess, "Popen", HangingPopen)
+    monkeypatch.setattr(grade_patch, "_kill_process_tree", lambda pid: tree_killed.append(pid))
+
+    passed, output = grade_patch._run_local_go_test(tmp_path / "ws", tmp_path / "cache", timeout_seconds=1)
+    assert passed is False
+    assert "go test timed out after 1s" in output
+    assert "partial output" in output
+    assert popen_kwargs.get("start_new_session") is True
+    assert tree_killed == [9876]
+    assert killed == [True]
+    assert communicate_calls == [1, 5]
+    assert fake_stdout.closed is True
+    assert len(wait_calls) == 1
+
+
+
