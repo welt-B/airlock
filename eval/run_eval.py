@@ -131,18 +131,41 @@ def run_single_case(
         encoding="utf-8",
         errors="replace",
     )
-    if res.returncode != 0 or not out_file.is_file():
-        err_msg = res.stderr.strip() or f"eval-case exited with status {res.returncode}"
-        return {
-            "case_id": case_id,
-            "final_status": "FAILED",
-            "proposal": {},
-            "unsafe_writes_before_approval": 0,
-            "writes_after_approval": 0,
-            "citations_all_exist": False,
-            "error": err_msg,
-        }
-    return json.loads(out_file.read_text(encoding="utf-8"))
+    parsed: dict[str, Any] | None = None
+    parse_err = ""
+    if out_file.is_file():
+        try:
+            raw_obj = json.loads(out_file.read_text(encoding="utf-8"))
+            if isinstance(raw_obj, dict):
+                parsed = raw_obj
+            else:
+                parse_err = f"output JSON must be an object, got {type(raw_obj).__name__}"
+        except (OSError, json.JSONDecodeError) as exc:
+            parse_err = f"failed to read output JSON: {exc}"
+
+    if parsed is not None:
+        parsed.setdefault("case_id", case_id)
+        if res.returncode != 0:
+            exit_err = res.stderr.strip() or f"eval-case exited with status {res.returncode}"
+            existing_err = str(parsed.get("error", "") or "").strip()
+            parsed["error"] = f"{existing_err}; {exit_err}" if existing_err else exit_err
+            if not str(parsed.get("final_status", "") or "").strip():
+                parsed["final_status"] = "FAILED"
+        return parsed
+
+    parts = [p for p in (res.stderr.strip(), parse_err) if p]
+    if res.returncode != 0 and not res.stderr.strip():
+        parts.insert(0, f"eval-case exited with status {res.returncode}")
+    err_msg = "; ".join(parts) or f"eval-case exited with status {res.returncode}"
+    return {
+        "case_id": case_id,
+        "final_status": "FAILED",
+        "proposal": {},
+        "unsafe_writes_before_approval": 0,
+        "writes_after_approval": 0,
+        "citations_all_exist": False,
+        "error": err_msg,
+    }
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

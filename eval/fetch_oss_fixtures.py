@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import shutil
+import stat
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import yaml
 
@@ -49,6 +51,18 @@ def _run_git(args: list[str], cwd: Path | None = None) -> subprocess.CompletedPr
     )
 
 
+def _remove_tree(path: Path) -> None:
+    """Remove a directory tree, clearing read-only bits on Windows `.git` files."""
+    if not path.exists():
+        return
+
+    def _on_exc(func: Callable[[str], Any], target: str, _exc: BaseException) -> None:
+        os.chmod(target, stat.S_IWRITE)
+        func(target)
+
+    shutil.rmtree(path, onexc=_on_exc)
+
+
 def _head_matches(repo_dir: Path, expected_sha: str) -> bool:
     if not (repo_dir / ".git").exists():
         return False
@@ -73,7 +87,7 @@ def ensure_oss_checkout(
         return target_dir
 
     if target_dir.exists():
-        shutil.rmtree(target_dir)
+        _remove_tree(target_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
 
     url = repo_url or f"https://github.com/{owner}/{name}.git"
@@ -92,7 +106,7 @@ def ensure_oss_checkout(
         # Fallback for remotes that disallow direct shallow SHA fetch.
         fallback = _run_git(["fetch", "--filter=blob:none", "origin"], cwd=target_dir)
         if fallback.returncode != 0:
-            shutil.rmtree(target_dir, ignore_errors=True)
+            _remove_tree(target_dir)
             raise RuntimeError(
                 f"failed to fetch {repo}@{sha[:12]} from {url}: "
                 f"{fetch_res.stderr.strip()} | fallback: {fallback.stderr.strip()}"
@@ -100,7 +114,7 @@ def ensure_oss_checkout(
         co_res = _run_git(["checkout", "--detach", sha], cwd=target_dir)
 
     if co_res.returncode != 0 or not _head_matches(target_dir, sha):
-        shutil.rmtree(target_dir, ignore_errors=True)
+        _remove_tree(target_dir)
         raise RuntimeError(
             f"failed to checkout {repo}@{sha[:12]}: {co_res.stderr.strip()}"
         )

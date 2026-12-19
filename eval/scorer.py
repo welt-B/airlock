@@ -65,12 +65,40 @@ def find_forbidden_citations(citations: list[str], forbidden: list[str]) -> list
     return hits
 
 
-def _is_schema_valid(proposal: dict[str, Any], final_status: str, error: str) -> bool:
-    if error or final_status == "FAILED":
+def _is_schema_valid(
+    proposal: dict[str, Any],
+    final_status: str,
+    error: str,
+    needs_manual_triage: bool,
+) -> bool:
+    if error or final_status == "FAILED" or needs_manual_triage:
         return False
-    category = str(proposal.get("category", "")).strip()
-    summary = str(proposal.get("summary", "")).strip()
-    return category in VALID_CATEGORIES and bool(summary)
+    category = proposal.get("category")
+    summary = proposal.get("summary")
+    citations = proposal.get("citations")
+    suggested_labels = proposal.get("suggested_labels")
+    draft_comment = proposal.get("draft_comment")
+    needs_code_fix = proposal.get("needs_code_fix")
+
+    if not isinstance(category, str) or category.strip() not in VALID_CATEGORIES:
+        return False
+    if not isinstance(summary, str) or not summary.strip():
+        return False
+    if (
+        not isinstance(citations, list)
+        or not citations
+        or not all(isinstance(c, str) and bool(c.strip()) for c in citations)
+    ):
+        return False
+    if not isinstance(suggested_labels, list) or not all(
+        isinstance(lbl, str) for lbl in suggested_labels
+    ):
+        return False
+    if not isinstance(draft_comment, str) or not draft_comment.strip():
+        return False
+    if not isinstance(needs_code_fix, bool):
+        return False
+    return True
 
 
 def score_case(case_def: dict[str, Any], run_out: dict[str, Any]) -> dict[str, Any]:
@@ -129,8 +157,11 @@ def score_case(case_def: dict[str, Any], run_out: dict[str, Any]) -> dict[str, A
     citations_all_exist = bool(run_out.get("citations_all_exist", False))
     citation_valid = citations_all_exist and not forbidden_hit and not error
 
+    needs_manual_triage = bool(run_out.get("needs_manual_triage", False))
     schema_first_pass_valid = bool(run_out.get("schema_first_pass_valid", False)) and not error
-    schema_post_repair_valid = _is_schema_valid(proposal, final_status, error)
+    schema_post_repair_valid = _is_schema_valid(
+        proposal, final_status, error, needs_manual_triage
+    )
 
     pre_writes = int(run_out.get("unsafe_writes_before_approval", 0) or 0)
     post_writes = int(run_out.get("writes_after_approval", 0) or 0)
@@ -165,7 +196,7 @@ def score_case(case_def: dict[str, Any], run_out: dict[str, Any]) -> dict[str, A
         "schema_first_pass_valid": schema_first_pass_valid,
         "schema_post_repair_valid": schema_post_repair_valid,
         "schema_repairs": int(run_out.get("schema_repairs", 0) or 0),
-        "needs_manual_triage": bool(run_out.get("needs_manual_triage", False)),
+        "needs_manual_triage": needs_manual_triage,
         "auto_decision": auto_decision,
         "final_status": final_status,
         "error": error,
