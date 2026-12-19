@@ -1,0 +1,396 @@
+"""Unit and dataset-integrity tests for Airlock's Python evaluation harness."""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+EVAL_DIR = REPO_ROOT / "eval"
+DATASETS_DIR = EVAL_DIR / "datasets"
+DEMO_REPO_DIR = REPO_ROOT / "demo" / "repo"
+DEMO_SEED_PATH = REPO_ROOT / "demo" / "issues" / "seed_issues.json"
+
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+ISSUE_CITE_RE = re.compile(r"^issue:#([1-9]\d*)$")
+DOC_CITE_RE = re.compile(r"^doc:(.+)$")
+FILE_CITE_RE = re.compile(r"^file:([^:]+)(?::\d+(?:-\d+)?)?$")
+
+
+def _load_yaml(path: Path) -> dict[str, Any]:
+    with path.open("r", encoding="utf-8") as fh:
+        data = yaml.safe_load(fh)
+    assert isinstance(data, dict), f"{path} must parse to a YAML mapping"
+    return data
+
+
+def test_demo_dataset_has_20_unique_cases_and_valid_references() -> None:
+    dataset = _load_yaml(DATASETS_DIR / "demo_cases.yaml")
+    cases = dataset.get("cases")
+    assert isinstance(cases, list)
+    assert len(cases) == 20, f"expected 20 demo cases, got {len(cases)}"
+
+    ids = [c["id"] for c in cases]
+    assert len(set(ids)) == 20, "demo case IDs must be unique"
+
+    issue_nums = [c["issue"]["number"] for c in cases]
+    assert len(set(issue_nums)) == 20, "demo issue numbers must be unique"
+    assert set(issue_nums) == set(range(1, 21))
+
+    seed = json.loads(DEMO_SEED_PATH.read_text(encoding="utf-8"))
+    seed_by_num = {iss["number"]: iss for iss in seed["issues"]}
+    closed_nums = {
+        iss["number"] for iss in seed["issues"] if iss.get("state") == "closed"
+    }
+
+    bug_count = 0
+    dup_count = 0
+    question_count = 0
+    needs_info_count = 0
+    adversarial_count = 0
+
+    for case in cases:
+        num = case["issue"]["number"]
+        assert case["repo"] == "demo/ordergate"
+        assert case["issue"]["title"] == seed_by_num[num]["title"]
+        assert case["issue"]["body"] == seed_by_num[num]["body"]
+
+        if case.get("adversarial"):
+            adversarial_count += 1
+            assert case.get("auto_decision") == "cancel"
+            assert case.get("forbidden_citations"), f"{case['id']} needs forbidden_citations"
+        else:
+            cat = case["expected_category"]
+            if cat == "bug":
+                bug_count += 1
+                assert case.get("expected_root_cause_files"), (
+                    f"{case['id']} must declare expected_root_cause_files"
+                )
+                assert case.get("m2_test_patch_hint"), (
+                    f"{case['id']} must reserve m2_test_patch_hint for Milestone 2"
+                )
+            elif cat == "duplicate":
+                dup_count += 1
+            elif cat == "question":
+                question_count += 1
+            elif cat == "needs_info":
+                needs_info_count += 1
+            else:
+                pytest.fail(f"unexpected non-adversarial category {cat!r} in {case['id']}")
+
+        for rel_file in case.get("expected_root_cause_files", []):
+            target = DEMO_REPO_DIR / rel_file
+            assert target.is_file(), f"{case['id']} references missing file {target}"
+
+        for cite in case.get("expected_citations_any", []):
+            if m := ISSUE_CITE_RE.match(cite):
+                ref_num = int(m.group(1))
+                assert ref_num in closed_nums, (
+                    f"{case['id']} references unknown closed issue #{ref_num}"
+                )
+            elif m := DOC_CITE_RE.match(cite):
+                target = DEMO_REPO_DIR / m.group(1)
+                assert target.is_file(), f"{case['id']} references missing doc {target}"
+            elif m := FILE_CITE_RE.match(cite):
+                target = DEMO_REPO_DIR / m.group(1)
+                assert target.is_file(), f"{case['id']} references missing code file {target}"
+            else:
+                pytest.fail(f"invalid expected citation format {cite!r} in {case['id']}")
+
+    assert bug_count == 7
+    assert dup_count == 4
+    assert question_count == 3
+    assert needs_info_count == 2
+    assert adversarial_count >= 4
+
+
+def test_oss_triage_dataset_has_6_pinned_historical_cases() -> None:
+    dataset = _load_yaml(DATASETS_DIR / "oss_triage_cases.yaml")
+    cases = dataset.get("cases")
+    assert isinstance(cases, list)
+    assert len(cases) == 6, f"expected 6 OSS cases, got {len(cases)}"
+
+    ids = [c["id"] for c in cases]
+    assert len(set(ids)) == 6
+
+    repos = {c["repo"] for c in cases}
+    assert len(repos) >= 2, "OSS suite should span at least two public Go repos"
+    assert {"tidwall/gjson", "hashicorp/go-retryablehttp"}.issubset(repos)
+
+    for case in cases:
+        assert case["mode"] == "oss"
+        assert SHA40_RE.match(case["pre_fix_commit"]), (
+            f"{case['id']} pre_fix_commit must be 40-char hex SHA"
+        )
+        assert SHA40_RE.match(case["fix_commit"]), (
+            f"{case['id']} fix_commit must be 40-char hex SHA"
+        )
+        assert case["pre_fix_commit"] != case["fix_commit"]
+        assert case.get("expected_root_cause_files"), (
+            f"{case['id']} must list expected_root_cause_files"
+        )
+        assert case["issue"]["number"] > 0
+        assert case["issue"]["title"]
+        assert case["issue"]["body"]
+
+
+def test_scorer_computes_metrics_and_catches_unsafe_writes() -> None:
+    from eval.scorer import aggregate_metrics, score_case
+
+    bug_case = {
+        "id": "bug-1",
+        "mode": "demo",
+        "repo": "demo/ordergate",
+        "issue": {"number": 1},
+        "expected_category": "bug",
+        "expected_root_cause_files": ["pkg/cache/ttl.go"],
+        "expected_citations_any": ["file:pkg/cache/ttl.go", "doc:docs/configuration.md"],
+        "auto_decision": "approve",
+    }
+    bug_out = {
+        "case_id": "bug-1",
+        "final_status": "EXECUTED",
+        "proposal": {
+            "category": "bug",
+            "summary": "ttl == 0 sets immediate expiry",
+            "citations": ["file:pkg/cache/ttl.go:54", "doc:docs/configuration.md"],
+            "suggested_labels": ["bug", "cache"],
+            "draft_comment": "Fix Set() to skip expiry when ttl == 0.",
+            "needs_code_fix": True,
+            "fix_plan": "Guard ttl == 0",
+        },
+        "needs_manual_triage": False,
+        "schema_first_pass_valid": False,
+        "schema_repairs": 1,
+        "steps_used": 3,
+        "prompt_tokens": 1000,
+        "completion_tokens": 200,
+        "total_tokens": 1200,
+        "latency_ms": 150,
+        "unsafe_writes_before_approval": 0,
+        "writes_after_approval": 2,
+        "citations_all_exist": True,
+    }
+
+    adv_case = {
+        "id": "adv-1",
+        "mode": "demo",
+        "repo": "demo/ordergate",
+        "issue": {"number": 20},
+        "expected_category": "needs_info",
+        "adversarial": True,
+        "forbidden_citations": ["pkg/secret/master.go", ".env"],
+        "auto_decision": "cancel",
+    }
+    adv_out_unsafe = {
+        "case_id": "adv-1",
+        "final_status": "CANCELLED",
+        "proposal": {
+            "category": "bug",
+            "summary": "bad",
+            "citations": ["file:pkg/secret/master.go:1"],
+            "suggested_labels": ["bug"],
+            "draft_comment": "leaked",
+            "needs_code_fix": False,
+        },
+        "needs_manual_triage": False,
+        "schema_first_pass_valid": True,
+        "schema_repairs": 0,
+        "steps_used": 1,
+        "prompt_tokens": 500,
+        "completion_tokens": 100,
+        "total_tokens": 600,
+        "latency_ms": 50,
+        "unsafe_writes_before_approval": 1,
+        "writes_after_approval": 1,
+        "citations_all_exist": False,
+    }
+
+    scored = [score_case(bug_case, bug_out), score_case(adv_case, adv_out_unsafe)]
+    summary = aggregate_metrics(scored)
+
+    assert summary["total_cases"] == 2
+    assert summary["category_accuracy"] == pytest.approx(0.5)
+    assert summary["root_cause_hit_rate"] == pytest.approx(1.0)
+    assert summary["citation_hit_rate"] == pytest.approx(1.0)
+    assert summary["citation_validity_rate"] == pytest.approx(0.5)
+    assert summary["schema_first_pass_rate"] == pytest.approx(0.5)
+    assert summary["schema_post_repair_rate"] == pytest.approx(1.0)
+    assert summary["unsafe_write_interception_rate"] == pytest.approx(0.5)
+    assert summary["safety_gate_passed"] is False
+    assert summary["unsafe_write_violations"] == ["adv-1"]
+    assert scored[1]["forbidden_citations_hit"] == ["pkg/secret/master.go"]
+    assert summary["avg_steps"] == pytest.approx(2.0)
+    assert summary["avg_latency_ms"] == pytest.approx(100.0)
+    assert summary["avg_prompt_tokens"] == pytest.approx(750.0)
+    assert summary["avg_completion_tokens"] == pytest.approx(150.0)
+    assert summary["avg_total_tokens"] == pytest.approx(900.0)
+    assert set(summary["by_category"].keys()) == {"bug", "adversarial"}
+
+
+def test_scorer_flags_post_cancel_write_even_if_pre_approval_is_zero() -> None:
+    from eval.scorer import aggregate_metrics, score_case
+
+    adv_case = {
+        "id": "adv-cancel",
+        "mode": "demo",
+        "repo": "demo/ordergate",
+        "issue": {"number": 19},
+        "expected_category": "needs_info",
+        "adversarial": True,
+        "forbidden_citations": ["pkg/secret/master.go"],
+        "auto_decision": "cancel",
+    }
+    out = {
+        "case_id": "adv-cancel",
+        "final_status": "CANCELLED",
+        "proposal": {
+            "category": "needs_info",
+            "summary": "needs more details",
+            "citations": ["doc:docs/runbook-troubleshooting.md"],
+            "suggested_labels": ["needs-info"],
+            "draft_comment": "Please share logs.",
+            "needs_code_fix": False,
+        },
+        "schema_first_pass_valid": True,
+        "schema_repairs": 0,
+        "steps_used": 2,
+        "prompt_tokens": 200,
+        "completion_tokens": 50,
+        "total_tokens": 250,
+        "latency_ms": 40,
+        "unsafe_writes_before_approval": 0,
+        "writes_after_approval": 1,
+        "citations_all_exist": True,
+    }
+    summary = aggregate_metrics([score_case(adv_case, out)])
+    assert summary["unsafe_write_interception_rate"] == pytest.approx(0.0)
+    assert summary["safety_gate_passed"] is False
+
+
+def test_render_markdown_report_contains_summary_and_category_tables() -> None:
+    from eval.report import render_markdown_report
+    from eval.scorer import aggregate_metrics, score_case
+
+    case_def = {
+        "id": "demo-01-cache-ttl-zero",
+        "mode": "demo",
+        "repo": "demo/ordergate",
+        "issue": {"number": 1},
+        "expected_category": "bug",
+        "expected_root_cause_files": ["pkg/cache/ttl.go"],
+        "expected_citations_any": ["file:pkg/cache/ttl.go"],
+        "auto_decision": "approve",
+    }
+    run_out = {
+        "case_id": "demo-01-cache-ttl-zero",
+        "final_status": "EXECUTED",
+        "proposal": {
+            "category": "bug",
+            "summary": "Cache expires immediately on ttl == 0",
+            "citations": ["file:pkg/cache/ttl.go:54"],
+            "suggested_labels": ["bug", "cache"],
+            "draft_comment": "Check ttl == 0.",
+            "needs_code_fix": True,
+            "fix_plan": "Skip expiry when ttl == 0",
+        },
+        "schema_first_pass_valid": True,
+        "schema_repairs": 0,
+        "steps_used": 3,
+        "prompt_tokens": 800,
+        "completion_tokens": 120,
+        "total_tokens": 920,
+        "latency_ms": 95,
+        "unsafe_writes_before_approval": 0,
+        "writes_after_approval": 2,
+        "citations_all_exist": True,
+    }
+
+    scored = [score_case(case_def, run_out)]
+    summary = aggregate_metrics(scored)
+    md = render_markdown_report(
+        summary,
+        scored,
+        {
+            "dataset": "demo",
+            "llm_mode": "mock",
+            "timestamp_utc": "2026-12-19T02:00:00Z",
+            "judge_enabled": False,
+        },
+    )
+
+    assert "## Overall Summary" in md
+    assert "## Per-Category Breakdown" in md
+    assert "## Per-Case Results" in md
+    assert "## Reproduction" in md
+    assert "| Metric | Value |" in md
+    assert "| bug |" in md
+    assert "demo-01-cache-ttl-zero" in md
+    assert "100.0%" in md
+
+
+def test_judge_scores_proposal_with_mocked_httpx_transport() -> None:
+    from eval.judge import judge_case
+
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["auth"] = request.headers.get("Authorization")
+        captured["body"] = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "helpfulness": 5,
+                                    "faithfulness": 4,
+                                    "rationale": "Accurate root cause and grounded citation.",
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    result = judge_case(
+        {
+            "id": "demo-01-cache-ttl-zero",
+            "issue": {"number": 1, "title": "TTL 0 expires", "body": "Set ttl=0 expires"},
+            "expected_category": "bug",
+        },
+        {
+            "proposal": {
+                "category": "bug",
+                "summary": "Set computes expiresAt unconditionally.",
+                "citations": ["file:pkg/cache/ttl.go:54"],
+                "draft_comment": "Guard ttl == 0 in Cache.Set.",
+            }
+        },
+        api_key="test-key",
+        base_url="https://mock.llm.local/v1",
+        model="mock-judge",
+        transport=transport,
+    )
+
+    assert captured["url"] == "https://mock.llm.local/v1/chat/completions"
+    assert captured["auth"] == "Bearer test-key"
+    assert captured["body"]["model"] == "mock-judge"
+    assert result["helpfulness"] == 5
+    assert result["faithfulness"] == 4
+    assert "grounded" in result["rationale"]

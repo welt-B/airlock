@@ -1,0 +1,171 @@
+# Optional real-world OSS triage benchmark suite (6 pinned historical bug fixes).
+# Fixtures are cloned on demand into .cache/oss-repos/<owner>__<repo>@<sha12>
+# only when running `--dataset oss` or `--dataset all`.
+version: 1
+description: >
+  Pinned historical Go bug-fix cases from lightweight public repositories
+  (tidwall/gjson and hashicorp/go-retryablehttp) for offline/live root-cause
+  localization and citation-grounding evaluation.
+
+cases:
+  - id: oss-gjson-400-path-panic
+    mode: oss
+    repo: tidwall/gjson
+    pre_fix_commit: 8d89927eff414537088a6092d53fecf6711c1e75
+    fix_commit: 9378d3bb93e20854e1677e0e0248e1d71ae5712f
+    auto_decision: cancel
+    expected_category: bug
+    expected_root_cause_files:
+      - gjson.go
+    expected_citations_any:
+      - file:gjson.go
+    allowed_labels:
+      - bug
+      - duplicate
+      - question
+      - needs-info
+    issue:
+      number: 400
+      title: "Result.Path panics on malformed JSON input `{\"b:\"2}`"
+      body: |
+        Calling `gjson.Get(doc, "b:").Path(doc)` on malformed JSON `{"b:"2}` panics with an index out of range error inside `revSquash` when scanning backward on an empty slice (`len(json) == 0`).
+
+        Expected: `Path` should not panic on malformed input.
+      state: open
+      author: oss-fixture
+      labels: []
+
+  - id: oss-gjson-403-broken-surrogate-utf8
+    mode: oss
+    repo: tidwall/gjson
+    pre_fix_commit: 690362d6edf4bcbde1e9f54d552d3814f1cd5bcb
+    fix_commit: a825fa56d6aca9ba0ac2a103cba8041c898b7d39
+    auto_decision: cancel
+    expected_category: bug
+    expected_root_cause_files:
+      - gjson.go
+    expected_citations_any:
+      - file:gjson.go
+    allowed_labels:
+      - bug
+      - duplicate
+      - question
+      - needs-info
+    issue:
+      number: 403
+      title: "UTF-8 character dropped after broken emoji surrogate pair in unescape"
+      body: |
+        Parsing JSON strings containing an unpaired high surrogate followed by another `\uXXXX` escape (for example `"a\ud83d\u2026b"` or `"\ud83d\ud83d\ude00"`) drops or corrupts subsequent characters compared to `encoding/json.Unmarshal`.
+
+        Expected: `unescape` should only pair a high surrogate (`0xD800..0xDBFF`) with a valid low surrogate (`0xDC00..0xDFFF`).
+      state: open
+      author: oss-fixture
+      labels: []
+
+  - id: oss-gjson-405-uint-20byte-string
+    mode: oss
+    repo: tidwall/gjson
+    pre_fix_commit: c6b726dc25831c0c573e08f161b98f1b7cffbaa6
+    fix_commit: f4220de6b5bd8e60fb9e96caa1153877c64d0299
+    auto_decision: cancel
+    expected_category: bug
+    expected_root_cause_files:
+      - gjson.go
+    expected_citations_any:
+      - file:gjson.go
+    allowed_labels:
+      - bug
+      - duplicate
+      - question
+      - needs-info
+    issue:
+      number: 405
+      title: "Uint() and Int() return wrong values for non-numeric 20-byte strings"
+      body: |
+        Calling `Parse("2026-09-17T18:04:00Z").Int()`, `.Uint()`, or `Parse("abcdefghijklmnopqrst").Uint()` returns bogus non-zero integers because the 20-byte branch in `parseUint` compares lexicographically against `"18446744073709551615"` without verifying every byte is an ASCII digit (`'0'..'9'`).
+
+        Expected: non-numeric 20-byte strings should return `0`.
+      state: open
+      author: oss-fixture
+      labels: []
+
+  - id: oss-retryablehttp-post-empty-body
+    mode: oss
+    repo: hashicorp/go-retryablehttp
+    pre_fix_commit: 2bcd5fe0ec97e72d6402ebe273570b965166d226
+    fix_commit: 7bf089a067d53f8b743b6bfd8ab4038455539792
+    auto_decision: cancel
+    expected_category: bug
+    expected_root_cause_files:
+      - client.go
+    expected_citations_any:
+      - file:client.go
+    allowed_labels:
+      - bug
+      - duplicate
+      - question
+      - needs-info
+    issue:
+      number: 1
+      title: "POST request with empty byte-slice body omits Content-Length header"
+      body: |
+        When building a retryable POST request with an empty body buffer (`len(buf) == 0`), `getBodyReaderAndContentLength` wraps it with `bytes.NewReader(buf)` instead of `http.NoBody`, causing `net/http` to send the request without a `Content-Length: 0` header.
+
+        Expected: empty buffered bodies should return `http.NoBody` with `contentLength = 0`.
+      state: open
+      author: oss-fixture
+      labels: []
+
+  - id: oss-retryablehttp-invalid-header
+    mode: oss
+    repo: hashicorp/go-retryablehttp
+    pre_fix_commit: 4165cf8897205a879a06b20d1ed0a2a76fbb6a17
+    fix_commit: a004c57d62e13f820c7ab31d06dc7794637cb147
+    auto_decision: cancel
+    expected_category: bug
+    expected_root_cause_files:
+      - client.go
+    expected_citations_any:
+      - file:client.go
+    allowed_labels:
+      - bug
+      - duplicate
+      - question
+      - needs-info
+    issue:
+      number: 2
+      title: "DefaultRetryPolicy retries non-transient invalid request header errors"
+      body: |
+        When a request contains an invalid header name or value rejected by `net/http` with an `"invalid header"` error, `baseRetryPolicy` treats it as retryable and repeats the doomed request until max retries are exhausted.
+
+        Expected: `DefaultRetryPolicy` should stop retrying immediately on invalid header errors.
+      state: open
+      author: oss-fixture
+      labels: []
+
+  - id: oss-retryablehttp-cert-error-go120
+    mode: oss
+    repo: hashicorp/go-retryablehttp
+    pre_fix_commit: a004c57d62e13f820c7ab31d06dc7794637cb147
+    fix_commit: a1a8ab82eb1779b8e09b2d6d2605bbf6fd059a17
+    auto_decision: cancel
+    expected_category: bug
+    expected_root_cause_files:
+      - client.go
+    expected_citations_any:
+      - file:client.go
+    allowed_labels:
+      - bug
+      - duplicate
+      - question
+      - needs-info
+    issue:
+      number: 3
+      title: "TLS certificate error check fails to stop retries on Go 1.20+"
+      body: |
+        In `baseRetryPolicy`, checking `v.Err.(x509.UnknownAuthorityError)` directly fails when Go 1.20+ wraps TLS verification errors inside `*tls.CertificateVerificationError`, causing permanent certificate failures to be retried.
+
+        Expected: certificate verification errors should not be retried on Go 1.20 and 1.21.
+      state: open
+      author: oss-fixture
+      labels: []
