@@ -409,6 +409,36 @@ func TestPreloadWorkspaceFiles_MissingCompanionsDoNotConsumeSlots(t *testing.T) 
 	}
 }
 
+func TestPreloadWorkspaceFiles_IncludesCitedDocsAfterSourceFiles(t *testing.T) {
+	wsDir := t.TempDir()
+	files := map[string]string{
+		"docs/configuration.md": "# Config\n`<= 0` means no expiry.\n",
+		"pkg/cache/ttl.go":      "package cache\n",
+		"pkg/cache/ttl_test.go": "package cache\n",
+	}
+	for rel, content := range files {
+		full := filepath.Join(wsDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	citations := []string{
+		"doc:docs/configuration.md",
+		"file:pkg/cache/ttl.go:10-20",
+	}
+	loaded := preloadWorkspaceFiles(wsDir, citations)
+	if len(loaded) != 3 {
+		t.Fatalf("loaded len = %d, want 3: %v", len(loaded), loaded)
+	}
+	if loaded[0].path != "pkg/cache/ttl.go" || loaded[1].path != "pkg/cache/ttl_test.go" || loaded[2].path != "docs/configuration.md" {
+		t.Fatalf("unexpected preload order (want source -> companion test -> doc): %v", loaded)
+	}
+}
+
 func TestParseAndValidatePatchPlan_RejectsNoOpReplaceEdits(t *testing.T) {
 	cases := []struct {
 		name  string

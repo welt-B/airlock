@@ -348,9 +348,9 @@ def _run_docker_go_test(work_dir: Path, docker_image: str, timeout_seconds: int)
                 return True, _truncate_output(text)
             last_output = text
             if _is_transient_docker_pipe_eof(text):
+                time.sleep(DOCKER_PIPE_RETRY_BACKOFF_SECONDS)
                 _force_remove_docker_container(container_name)
                 if attempt == 0:
-                    time.sleep(DOCKER_PIPE_RETRY_BACKOFF_SECONDS)
                     continue
             return False, _truncate_output(text)
         except subprocess.TimeoutExpired as exc:

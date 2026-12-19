@@ -6,7 +6,7 @@ All OrderGate components are configured via environment variables or constructor
 
 | Setting | Default | Contract |
 | --- | --- | --- |
-| `CACHE_DEFAULT_TTL` | `5m` | Positive Go duration (e.g. `30s`, `5m`). **`0` means no expiry**: entries stored with `ttl == 0` must remain cached indefinitely until explicitly deleted via `Delete` or evicted on restart. |
+| `CACHE_DEFAULT_TTL` | `5m` | Positive Go duration (e.g. `30s`, `5m`). **`<= 0` means no expiry**: entries stored with `ttl <= 0` (zero or negative duration) must remain cached indefinitely until explicitly deleted via `Delete` or evicted on restart. |
 | `CACHE_MAX_ENTRIES` | `10000` | Soft capacity guideline for sizing hot key caches and monitoring `Stats().Entries`. |
 | `REDIS_POOL_SIZE` | `32` | Upstream Redis pool size when running behind the distributed cache adapter. See incident `#101` in the runbook before lowering this value. |
 
