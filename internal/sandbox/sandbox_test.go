@@ -3,11 +3,13 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -630,7 +632,7 @@ func TestLocalProcessRunner_ExecutesRealGoTestsAndCatchesFailureAndTimeout(t *te
 		}
 	})
 
-	t.Run("timeout_terminates_sleeping_test", func(t *testing.T) {
+	t.Run("timeout_marks_timed_out", func(t *testing.T) {
 		if err := ws.ResetToHEAD(ctx); err != nil {
 			t.Fatalf("ResetToHEAD: %v", err)
 		}
@@ -656,6 +658,129 @@ func TestLocalProcessRunner_ExecutesRealGoTestsAndCatchesFailureAndTimeout(t *te
 		}
 		if elapsed > 15*time.Second {
 			t.Fatalf("timeout test took too long (%s); child process may not have been killed", elapsed)
+		}
+	})
+
+	t.Run("timeout_terminates_sleeping_test", func(t *testing.T) {
+		if err := ws.ResetToHEAD(ctx); err != nil {
+			t.Fatalf("ResetToHEAD: %v", err)
+		}
+		markerDir := t.TempDir()
+		markerPath := filepath.Join(markerDir, "started.marker")
+		heartbeatPath := filepath.Join(markerDir, "heartbeat.log")
+		sleepTestSrc := fmt.Sprintf(`package cache
+
+import (
+	"os"
+	"testing"
+	"time"
+)
+
+func appendHeartbeat(path string) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	_, _ = f.WriteString("tick\n")
+	_ = f.Close()
+}
+
+func TestSleepForever(t *testing.T) {
+	appendHeartbeat(%s)
+	if err := os.WriteFile(%s, []byte("started"), 0o644); err != nil {
+		t.Fatalf("write marker: %%v", err)
+	}
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.After(30 * time.Second)
+	for {
+		select {
+		case <-deadline:
+			return
+		case <-ticker.C:
+			appendHeartbeat(%s)
+		}
+	}
+}
+`, strconv.Quote(heartbeatPath), strconv.Quote(markerPath), strconv.Quote(heartbeatPath))
+
+		if _, err := ws.ApplyEdits([]FileEdit{
+			{
+				Path:      "pkg/cache/sleep_test.go",
+				Operation: EditOpCreate,
+				Replace:   sleepTestSrc,
+			},
+		}); err != nil {
+			t.Fatalf("ApplyEdits sleeping test: %v", err)
+		}
+
+		type runOutcome struct {
+			res *TestRunResult
+			err error
+		}
+		done := make(chan runOutcome, 1)
+		runCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+
+		go func() {
+			runner := NewLocalProcessRunner(30 * time.Second)
+			res, err := runner.RunTests(runCtx, wsDir, "./pkg/cache")
+			done <- runOutcome{res: res, err: err}
+		}()
+
+		waitDeadline := time.NewTimer(25 * time.Second)
+		defer waitDeadline.Stop()
+		poll := time.NewTicker(20 * time.Millisecond)
+		defer poll.Stop()
+
+		started := false
+		for !started {
+			if _, err := os.Stat(markerPath); err == nil {
+				started = true
+				break
+			}
+			select {
+			case out := <-done:
+				t.Fatalf("test exited before marker file was created: res=%+v err=%v", out.res, out.err)
+			case <-waitDeadline.C:
+				cancel()
+				t.Fatalf("timed out waiting for compiled test binary to create %q", markerPath)
+			case <-poll.C:
+			}
+		}
+
+		cancelAt := time.Now()
+		cancel()
+
+		var out runOutcome
+		select {
+		case out = <-done:
+		case <-time.After(15 * time.Second):
+			t.Fatal("RunTests did not return after cancel; child process tree may still be alive")
+		}
+		elapsed := time.Since(cancelAt)
+
+		if !errors.Is(out.err, context.Canceled) {
+			t.Fatalf("expected context.Canceled after marker-triggered cancel, got %v (res=%+v)", out.err, out.res)
+		}
+		if out.res == nil || out.res.Passed || out.res.Backend != "local" {
+			t.Fatalf("unexpected canceled result: %+v", out.res)
+		}
+		if elapsed > 10*time.Second {
+			t.Fatalf("cancel took too long (%s); running *.test.exe may not have been killed", elapsed)
+		}
+
+		info1, err := os.Stat(heartbeatPath)
+		if err != nil {
+			t.Fatalf("stat heartbeat immediately after return: %v", err)
+		}
+		time.Sleep(350 * time.Millisecond)
+		info2, err := os.Stat(heartbeatPath)
+		if err != nil {
+			t.Fatalf("stat heartbeat after wait: %v", err)
+		}
+		if info2.Size() != info1.Size() {
+			t.Fatalf("compiled test binary continued running after RunTests returned: heartbeat grew from %d to %d bytes", info1.Size(), info2.Size())
 		}
 	})
 }

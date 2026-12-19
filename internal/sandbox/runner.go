@@ -438,6 +438,7 @@ func buildLocalRunnerEnv(goCacheDir, goTmpDir string) []string {
 
 func runCommandCapture(ctx context.Context, name string, args ...string) ([]byte, int, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.WaitDelay = localWaitDelay
 	outBuf := newLimitedOutputWriter(maxTestOutputBytes)
 	cmd.Stdout = outBuf
 	cmd.Stderr = outBuf
