@@ -2,12 +2,17 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+	"unicode/utf8"
 )
 
 func initFixtureRepo(t *testing.T, files map[string]string) string {
@@ -358,5 +363,349 @@ func TestPrepareWorkspace_HandlesUncommittedSourceState(t *testing.T) {
 	}
 	if strings.TrimSpace(diff) != "" {
 		t.Fatalf("expected clean baseline diff in isolated workspace, got:\n%s", diff)
+	}
+}
+
+var containerNamePattern = regexp.MustCompile(`^airlock-sbx-[0-9a-f]{12}$`)
+
+func TestDockerRunner_BuildsHardenedArgsAndKillsContainerOnTimeout(t *testing.T) {
+	wsDir := t.TempDir()
+	modCacheDir := t.TempDir()
+	absWs, err := filepath.Abs(wsDir)
+	if err != nil {
+		t.Fatalf("abs wsDir: %v", err)
+	}
+	absModCache, err := filepath.Abs(modCacheDir)
+	if err != nil {
+		t.Fatalf("abs modCacheDir: %v", err)
+	}
+
+	t.Run("hardened_args_and_pass", func(t *testing.T) {
+		var calls [][]string
+		var names []string
+		runner := NewDockerRunner(DockerRunnerConfig{
+			Image:         "golang:1.26-alpine",
+			Timeout:       5 * time.Second,
+			CPUs:          "1",
+			Memory:        "512m",
+			PIDsLimit:     128,
+			GoModCacheDir: modCacheDir,
+		})
+		runner.execFn = func(_ context.Context, name string, args ...string) ([]byte, int, error) {
+			names = append(names, name)
+			cp := append([]string(nil), args...)
+			calls = append(calls, cp)
+			return []byte("ok  \texample.com/pkg/cache\t0.012s\n"), 0, nil
+		}
+
+		res, err := runner.RunTests(context.Background(), wsDir, "./pkg/cache")
+		if err != nil {
+			t.Fatalf("RunTests unexpected error: %v", err)
+		}
+		if !res.Passed || res.TimedOut || res.ExitCode != 0 || res.Backend != "docker" {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		if len(calls) != 1 || names[0] != "docker" {
+			t.Fatalf("expected 1 docker call, got names=%v calls=%v", names, calls)
+		}
+		args := calls[0]
+		if len(args) < 4 || !containerNamePattern.MatchString(args[3]) {
+			t.Fatalf("expected generated container name airlock-sbx-<12-hex> at args[3], got %v", args)
+		}
+		want := []string{
+			"run",
+			"--rm",
+			"--name", args[3],
+			"--network=none",
+			"--cpus=1",
+			"--memory=512m",
+			"--pids-limit=128",
+			"--read-only",
+			"--tmpfs", "/tmp:rw,exec,size=256m",
+			"--tmpfs", "/gocache:rw,size=256m",
+			"--user", "65532:65532",
+			"-e", "GOCACHE=/gocache",
+			"-e", "GOTOOLCHAIN=local",
+			"-e", "CGO_ENABLED=0",
+			"-v", absWs + ":/workspace:rw",
+			"-v", absModCache + ":/gomodcache:ro",
+			"-e", "GOMODCACHE=/gomodcache",
+			"-w", "/workspace",
+			"golang:1.26-alpine",
+			"go", "test", "-count=1", "./pkg/cache",
+		}
+		if !reflect.DeepEqual(args, want) {
+			t.Fatalf("docker args mismatch:\ngot:  %q\nwant: %q", args, want)
+		}
+	})
+
+	t.Run("defaults_without_gomodcache", func(t *testing.T) {
+		var gotArgs []string
+		runner := NewDockerRunner(DockerRunnerConfig{})
+		runner.execFn = func(_ context.Context, _ string, args ...string) ([]byte, int, error) {
+			gotArgs = append([]string(nil), args...)
+			return []byte("ok\n"), 0, nil
+		}
+
+		res, err := runner.RunTests(context.Background(), wsDir)
+		if err != nil {
+			t.Fatalf("RunTests unexpected error: %v", err)
+		}
+		if !res.Passed || res.Backend != "docker" {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		for _, a := range gotArgs {
+			if a == "GOMODCACHE=/gomodcache" {
+				t.Fatalf("unexpected GOMODCACHE env when GoModCacheDir is empty: %v", gotArgs)
+			}
+		}
+		tail := gotArgs[len(gotArgs)-5:]
+		wantTail := []string{"golang:1.26-alpine", "go", "test", "-count=1", "./..."}
+		if !reflect.DeepEqual(tail, wantTail) {
+			t.Fatalf("unexpected default command tail: got %v, want %v", tail, wantTail)
+		}
+	})
+
+	t.Run("rejects_flag_injection_and_traversal", func(t *testing.T) {
+		called := false
+		runner := NewDockerRunner(DockerRunnerConfig{})
+		runner.execFn = func(_ context.Context, _ string, _ ...string) ([]byte, int, error) {
+			called = true
+			return nil, 0, nil
+		}
+		for _, pkg := range []string{"", "-exec=sh", "-race", "../outside", "./pkg/../../outside", "..", `..\escape`, "/etc", `C:\Windows`} {
+			if _, err := runner.RunTests(context.Background(), wsDir, pkg); err == nil {
+				t.Errorf("expected error for package %q, got nil", pkg)
+			}
+		}
+		if called {
+			t.Fatal("execFn must not be called when package validation fails")
+		}
+	})
+
+	t.Run("timeout_kills_container", func(t *testing.T) {
+		var mu sync.Mutex
+		type recordedCall struct {
+			name        string
+			args        []string
+			ctxErr      error
+			hasDeadline bool
+		}
+		var recorded []recordedCall
+		runner := NewDockerRunner(DockerRunnerConfig{
+			Timeout: 100 * time.Millisecond,
+		})
+		runner.execFn = func(ctx context.Context, name string, args ...string) ([]byte, int, error) {
+			if len(args) > 0 && args[0] == "run" {
+				<-ctx.Done()
+				mu.Lock()
+				recorded = append(recorded, recordedCall{name: name, args: append([]string(nil), args...), ctxErr: ctx.Err()})
+				mu.Unlock()
+				return []byte("still running..."), -1, ctx.Err()
+			}
+			_, hasDeadline := ctx.Deadline()
+			mu.Lock()
+			recorded = append(recorded, recordedCall{name: name, args: append([]string(nil), args...), ctxErr: ctx.Err(), hasDeadline: hasDeadline})
+			mu.Unlock()
+			return []byte("removed"), 0, nil
+		}
+
+		res, err := runner.RunTests(context.Background(), wsDir, "./...")
+		if err != nil {
+			t.Fatalf("expected nil error on timeout, got %v", err)
+		}
+		if res.Passed || !res.TimedOut || res.ExitCode != -1 || res.Backend != "docker" {
+			t.Fatalf("unexpected timeout result: %+v", res)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(recorded) != 2 {
+			t.Fatalf("expected 2 docker calls (run + rm -f), got %d: %+v", len(recorded), recorded)
+		}
+		containerName := recorded[0].args[3]
+		if !containerNamePattern.MatchString(containerName) {
+			t.Fatalf("unexpected container name: %q", containerName)
+		}
+		killCall := recorded[1]
+		wantKill := []string{"rm", "-f", containerName}
+		if killCall.name != "docker" || !reflect.DeepEqual(killCall.args, wantKill) {
+			t.Fatalf("unexpected cleanup call: got %s %v, want docker %v", killCall.name, killCall.args, wantKill)
+		}
+		if killCall.ctxErr != nil || !killCall.hasDeadline {
+			t.Fatalf("cleanup call must run with a fresh bounded context: err=%v hasDeadline=%v", killCall.ctxErr, killCall.hasDeadline)
+		}
+	})
+
+	t.Run("failure_returns_result_without_infra_error", func(t *testing.T) {
+		runner := NewDockerRunner(DockerRunnerConfig{})
+		runner.execFn = func(_ context.Context, _ string, _ ...string) ([]byte, int, error) {
+			return []byte("--- FAIL: TestBroken\n"), 1, errors.New("exit status 1")
+		}
+		res, err := runner.RunTests(context.Background(), wsDir, "./pkg/cache")
+		if err != nil {
+			t.Fatalf("expected nil error on test failure, got %v", err)
+		}
+		if res.Passed || res.TimedOut || res.ExitCode != 1 || !strings.Contains(res.Output, "TestBroken") {
+			t.Fatalf("unexpected failure result: %+v", res)
+		}
+	})
+
+	t.Run("caps_output_to_32kib_utf8_safe", func(t *testing.T) {
+		headMarker := "HEAD-START-MARKER\n"
+		tailMarker := "\nTAIL-END-MARKER"
+		big := headMarker + strings.Repeat("中文日志🚀", 8000) + tailMarker
+		runner := NewDockerRunner(DockerRunnerConfig{})
+		runner.execFn = func(_ context.Context, _ string, _ ...string) ([]byte, int, error) {
+			return []byte(big), 1, errors.New("exit status 1")
+		}
+		res, err := runner.RunTests(context.Background(), wsDir, "./...")
+		if err != nil {
+			t.Fatalf("RunTests unexpected error: %v", err)
+		}
+		if len(res.Output) > 32*1024 {
+			t.Fatalf("output len = %d, want <= %d", len(res.Output), 32*1024)
+		}
+		if !utf8.ValidString(res.Output) {
+			t.Fatal("truncated output is not valid UTF-8")
+		}
+		if !strings.HasPrefix(res.Output, headMarker) || !strings.HasSuffix(res.Output, tailMarker) {
+			t.Fatal("truncated output must preserve head and tail markers")
+		}
+		if !strings.Contains(res.Output, "[... truncated ") {
+			t.Fatal("truncated output missing truncation marker")
+		}
+	})
+}
+
+func TestLocalProcessRunner_ExecutesRealGoTestsAndCatchesFailureAndTimeout(t *testing.T) {
+	ctx := context.Background()
+	demoRepo := filepath.Join("..", "..", "demo", "repo")
+	ws, err := PrepareWorkspace(ctx, demoRepo)
+	if err != nil {
+		t.Fatalf("PrepareWorkspace(demo/repo): %v", err)
+	}
+	wsDir := ws.Dir()
+	defer func() {
+		if err := ws.Close(); err != nil {
+			t.Fatalf("Close workspace: %v", err)
+		}
+		if _, err := os.Stat(wsDir); !os.IsNotExist(err) {
+			t.Fatalf("expected workspace %q to be deleted after Close", wsDir)
+		}
+	}()
+
+	t.Run("green_pass_at_head", func(t *testing.T) {
+		runner := NewLocalProcessRunner(30 * time.Second)
+		res, err := runner.RunTests(ctx, wsDir, "./...")
+		if err != nil {
+			t.Fatalf("RunTests unexpected error: %v", err)
+		}
+		if !res.Passed || res.TimedOut || res.ExitCode != 0 || res.Backend != "local" {
+			t.Fatalf("expected green pass, got %+v\noutput:\n%s", res, res.Output)
+		}
+	})
+
+	t.Run("catches_failing_test", func(t *testing.T) {
+		_, err := ws.ApplyEdits([]FileEdit{
+			{
+				Path:      "pkg/cache/fail_test.go",
+				Operation: EditOpCreate,
+				Replace:   "package cache\n\nimport \"testing\"\n\nfunc TestIntentionalFail(t *testing.T) {\n\tt.Fatal(\"boom-local-runner\")\n}\n",
+			},
+		})
+		if err != nil {
+			t.Fatalf("ApplyEdits failing test: %v", err)
+		}
+		runner := NewLocalProcessRunner(30 * time.Second)
+		res, err := runner.RunTests(ctx, wsDir, "./pkg/cache")
+		if err != nil {
+			t.Fatalf("RunTests unexpected error: %v", err)
+		}
+		if res.Passed || res.TimedOut || res.ExitCode == 0 || res.Backend != "local" {
+			t.Fatalf("expected failing result, got %+v", res)
+		}
+		if !strings.Contains(res.Output, "boom-local-runner") {
+			t.Fatalf("expected failure output to contain boom-local-runner, got:\n%s", res.Output)
+		}
+	})
+
+	t.Run("timeout_terminates_sleeping_test", func(t *testing.T) {
+		if err := ws.ResetToHEAD(ctx); err != nil {
+			t.Fatalf("ResetToHEAD: %v", err)
+		}
+		_, err := ws.ApplyEdits([]FileEdit{
+			{
+				Path:      "pkg/cache/sleep_test.go",
+				Operation: EditOpCreate,
+				Replace:   "package cache\n\nimport (\n\t\"testing\"\n\t\"time\"\n)\n\nfunc TestHang(t *testing.T) {\n\ttime.Sleep(30 * time.Second)\n}\n",
+			},
+		})
+		if err != nil {
+			t.Fatalf("ApplyEdits sleeping test: %v", err)
+		}
+		start := time.Now()
+		runner := NewLocalProcessRunner(1 * time.Second)
+		res, err := runner.RunTests(ctx, wsDir, "./pkg/cache")
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("expected nil error on timeout, got %v", err)
+		}
+		if res.Passed || !res.TimedOut || res.Backend != "local" {
+			t.Fatalf("expected timeout result, got %+v\noutput:\n%s", res, res.Output)
+		}
+		if elapsed > 15*time.Second {
+			t.Fatalf("timeout test took too long (%s); child process may not have been killed", elapsed)
+		}
+	})
+}
+
+func TestNewRunner_Modes(t *testing.T) {
+	origProbe := probeDockerFn
+	defer func() { probeDockerFn = origProbe }()
+
+	r, err := NewRunner("docker", "golang:1.26-alpine", 10*time.Second)
+	if err != nil {
+		t.Fatalf("NewRunner(docker): %v", err)
+	}
+	if r.Backend() != "docker" {
+		t.Fatalf("expected docker backend, got %q", r.Backend())
+	}
+
+	r, err = NewRunner("local", "", 10*time.Second)
+	if err != nil {
+		t.Fatalf("NewRunner(local): %v", err)
+	}
+	if r.Backend() != "local" {
+		t.Fatalf("expected local backend, got %q", r.Backend())
+	}
+
+	probeDockerFn = func(_ context.Context) error { return nil }
+	r, err = NewRunner("auto", "golang:1.26-alpine", 10*time.Second)
+	if err != nil {
+		t.Fatalf("NewRunner(auto/docker-up): %v", err)
+	}
+	if r.Backend() != "docker" {
+		t.Fatalf("expected docker backend when probe succeeds, got %q", r.Backend())
+	}
+
+	probeDockerFn = func(ctx context.Context) error {
+		if _, ok := ctx.Deadline(); !ok {
+			t.Error("expected docker probe context to carry a deadline")
+		}
+		return errors.New("daemon unavailable")
+	}
+	r, err = NewRunner("auto", "golang:1.26-alpine", 10*time.Second)
+	if err != nil {
+		t.Fatalf("NewRunner(auto/docker-down): %v", err)
+	}
+	if r.Backend() != "local" {
+		t.Fatalf("expected local backend when probe fails, got %q", r.Backend())
+	}
+
+	for _, bad := range []string{"", "podman", "invalid"} {
+		if _, err := NewRunner(bad, "", 10*time.Second); err == nil {
+			t.Errorf("expected error for invalid mode %q, got nil", bad)
+		}
 	}
 }
