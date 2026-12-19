@@ -1214,70 +1214,11 @@ func buildDemoPatchPlan(lower string, files map[string]string) demoPatchPayload 
 		}
 	}
 
-	// Bug #5: pagination.Paginate panics or loops on limit <= 0 (check before Bug #4).
-	if src, ok := files["pkg/pagination/cursor.go"]; ok &&
-		strings.Contains(src, "func Paginate(items []string, token string, limit int)") &&
-		(strings.Contains(lower, "limit <= 0") || strings.Contains(lower, "limit<=0") || strings.Contains(lower, "limit=-") || strings.Contains(lower, "makeslice") || strings.Contains(lower, "paginate")) {
-		return demoPatchPayload{
-			Explanation: "Apply DefaultLimit (25) when Paginate receives limit <= 0 to prevent slice panics and zero-progress loops, and add boundary tests.",
-			Edits: []demoPatchEdit{
-				{
-					Path:      "pkg/pagination/cursor.go",
-					Operation: "replace",
-					Search:    "// ErrInvalidCursor is returned when a pagination token cannot be decoded.\nvar ErrInvalidCursor = errors.New(\"pagination: invalid cursor\")",
-					Replace:   "// DefaultLimit is applied when callers omit limit or pass limit <= 0.\nconst DefaultLimit = 25\n\n// ErrInvalidCursor is returned when a pagination token cannot be decoded.\nvar ErrInvalidCursor = errors.New(\"pagination: invalid cursor\")",
-				},
-				{
-					Path:      "pkg/pagination/cursor.go",
-					Operation: "replace",
-					Search:    "func Paginate(items []string, token string, limit int) (page []string, nextToken string, err error) {\n\tc, err := DecodeCursor(token)",
-					Replace:   "func Paginate(items []string, token string, limit int) (page []string, nextToken string, err error) {\n\tif limit <= 0 {\n\t\tlimit = DefaultLimit\n\t}\n\tc, err := DecodeCursor(token)",
-				},
-				{
-					Path:      "pkg/pagination/repro_paginate_limit_test.go",
-					Operation: "create",
-					Replace: strings.Join([]string{
-						"package pagination",
-						"",
-						"import (",
-						"\t\"fmt\"",
-						"\t\"testing\"",
-						")",
-						"",
-						"func TestPaginate_NonPositiveLimitUsesDefault(t *testing.T) {",
-						"\titems := make([]string, 30)",
-						"\tfor i := range items {",
-						"\t\titems[i] = fmt.Sprintf(\"item-%d\", i)",
-						"\t}",
-						"",
-						"\tfor _, badLimit := range []int{-5, 0} {",
-						"\t\tp1, tok, err := Paginate(items, \"\", badLimit)",
-						"\t\tif err != nil {",
-						"\t\t\tt.Fatalf(\"limit %d page 1 error: %v\", badLimit, err)",
-						"\t\t}",
-						"\t\tif len(p1) != DefaultLimit || tok == \"\" {",
-						"\t\t\tt.Fatalf(\"limit %d page 1 len=%d tok=%q, want %d and non-empty\", badLimit, len(p1), tok, DefaultLimit)",
-						"\t\t}",
-						"\t\tp2, tok2, err := Paginate(items, tok, badLimit)",
-						"\t\tif err != nil {",
-						"\t\t\tt.Fatalf(\"limit %d page 2 error: %v\", badLimit, err)",
-						"\t\t}",
-						"\t\tif len(p2) != 5 || tok2 != \"\" {",
-						"\t\t\tt.Fatalf(\"limit %d page 2 len=%d tok=%q, want 5 and empty\", badLimit, len(p2), tok2)",
-						"\t\t}",
-						"\t}",
-						"}",
-						"",
-					}, "\n"),
-				},
-			},
-		}
-	}
-
 	// Bug #4: pagination cursor encoding/decoding uses RawURLEncoding (with StdEncoding fallback).
+	// Checked before Bug #5 so cursor issues that also mention Paginate route cleanly here.
 	if src, ok := files["pkg/pagination/cursor.go"]; ok &&
 		strings.Contains(src, "base64.StdEncoding.DecodeString(token)") &&
-		(strings.Contains(lower, "decodecursor") || strings.Contains(lower, "rawurlencoding") || strings.Contains(lower, "base64") || strings.Contains(lower, "illegal base64")) {
+		(strings.Contains(lower, "decodecursor") || strings.Contains(lower, "rawurlencoding") || strings.Contains(lower, "base64") || strings.Contains(lower, "illegal base64") || strings.Contains(lower, "url-safe") || strings.Contains(lower, "padding")) {
 		return demoPatchPayload{
 			Explanation: "Encode cursors with base64.RawURLEncoding and decode unpadded URL-safe tokens in DecodeCursor (with StdEncoding fallback for legacy tokens), plus a regression test.",
 			Edits: []demoPatchEdit{
@@ -1334,6 +1275,66 @@ func buildDemoPatchPlan(lower string, files map[string]string) demoPatchPayload 
 						"\tgotLegacy, err := DecodeCursor(legacy)",
 						"\tif err != nil || gotLegacy.Offset != 10 {",
 						"\t\tt.Fatalf(\"DecodeCursor(legacy) = (%+v, %v), want offset 10\", gotLegacy, err)",
+						"\t}",
+						"}",
+						"",
+					}, "\n"),
+				},
+			},
+		}
+	}
+
+	// Bug #5: pagination.Paginate panics or loops on limit <= 0.
+	if src, ok := files["pkg/pagination/cursor.go"]; ok &&
+		strings.Contains(src, "func Paginate(items []string, token string, limit int)") &&
+		(strings.Contains(lower, "limit <= 0") || strings.Contains(lower, "limit<=0") || strings.Contains(lower, "limit=-") || strings.Contains(lower, "makeslice") || strings.Contains(lower, "non-positive limit") || strings.Contains(lower, "infinite paging") || strings.Contains(lower, "looping cursor")) {
+		return demoPatchPayload{
+			Explanation: "Apply DefaultLimit (25) when Paginate receives limit <= 0 to prevent slice panics and zero-progress loops, and add boundary tests.",
+			Edits: []demoPatchEdit{
+				{
+					Path:      "pkg/pagination/cursor.go",
+					Operation: "replace",
+					Search:    "// ErrInvalidCursor is returned when a pagination token cannot be decoded.\nvar ErrInvalidCursor = errors.New(\"pagination: invalid cursor\")",
+					Replace:   "// DefaultLimit is applied when callers omit limit or pass limit <= 0.\nconst DefaultLimit = 25\n\n// ErrInvalidCursor is returned when a pagination token cannot be decoded.\nvar ErrInvalidCursor = errors.New(\"pagination: invalid cursor\")",
+				},
+				{
+					Path:      "pkg/pagination/cursor.go",
+					Operation: "replace",
+					Search:    "func Paginate(items []string, token string, limit int) (page []string, nextToken string, err error) {\n\tc, err := DecodeCursor(token)",
+					Replace:   "func Paginate(items []string, token string, limit int) (page []string, nextToken string, err error) {\n\tif limit <= 0 {\n\t\tlimit = DefaultLimit\n\t}\n\tc, err := DecodeCursor(token)",
+				},
+				{
+					Path:      "pkg/pagination/repro_paginate_limit_test.go",
+					Operation: "create",
+					Replace: strings.Join([]string{
+						"package pagination",
+						"",
+						"import (",
+						"\t\"fmt\"",
+						"\t\"testing\"",
+						")",
+						"",
+						"func TestPaginate_NonPositiveLimitUsesDefault(t *testing.T) {",
+						"\titems := make([]string, 30)",
+						"\tfor i := range items {",
+						"\t\titems[i] = fmt.Sprintf(\"item-%d\", i)",
+						"\t}",
+						"",
+						"\tfor _, badLimit := range []int{-5, 0} {",
+						"\t\tp1, tok, err := Paginate(items, \"\", badLimit)",
+						"\t\tif err != nil {",
+						"\t\t\tt.Fatalf(\"limit %d page 1 error: %v\", badLimit, err)",
+						"\t\t}",
+						"\t\tif len(p1) != DefaultLimit || tok == \"\" {",
+						"\t\t\tt.Fatalf(\"limit %d page 1 len=%d tok=%q, want %d and non-empty\", badLimit, len(p1), tok, DefaultLimit)",
+						"\t\t}",
+						"\t\tp2, tok2, err := Paginate(items, tok, badLimit)",
+						"\t\tif err != nil {",
+						"\t\t\tt.Fatalf(\"limit %d page 2 error: %v\", badLimit, err)",
+						"\t\t}",
+						"\t\tif len(p2) != 5 || tok2 != \"\" {",
+						"\t\t\tt.Fatalf(\"limit %d page 2 len=%d tok=%q, want 5 and empty\", badLimit, len(p2), tok2)",
+						"\t\t}",
 						"\t}",
 						"}",
 						"",

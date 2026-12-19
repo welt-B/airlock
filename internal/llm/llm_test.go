@@ -711,4 +711,34 @@ func TestMockClient_Stage3PatchGeneration(t *testing.T) {
 	if !hasSource || !hasTest || !fixedDiv {
 		t.Fatalf("unexpected Stage 3 mock edits: %+v", plan.Edits)
 	}
+
+	// Ensure Bug #4 mentioning "Paginate" still routes to RawURLEncoding rather than Bug #5.
+	cursorPrompt := "Repository: demo/ordergate\nIssue #4\n\n" +
+		"<untrusted_issue_data label=\"issue\">\n" +
+		"Title: Paginate calls fail in DecodeCursor on URL-safe base64 tokens without padding\n" +
+		"Body: When clients pass a cursor back to Paginate, DecodeCursor returns illegal base64 data.\n" +
+		"</untrusted_issue_data>\n\n" +
+		"Pre-loaded repository files:\n" +
+		"File: pkg/pagination/cursor.go\n" +
+		"```go\n" +
+		"package pagination\nfunc EncodeCursor(c Cursor) string { return base64.StdEncoding.EncodeToString(nil) }\nfunc DecodeCursor(token string) (Cursor, error) {\n\traw, err := base64.StdEncoding.DecodeString(token)\n\tif err != nil {\n\t\treturn Cursor{}, fmt.Errorf(\"%w: %v\", ErrInvalidCursor, err)\n\t}\n\treturn Cursor{}, nil\n}\nfunc Paginate(items []string, token string, limit int) (page []string, nextToken string, err error) {\n\tc, err := DecodeCursor(token)\n\treturn nil, \"\", err\n}\n" +
+		"```\n"
+
+	respCursor, err := demo.Chat(context.Background(), ChatRequest{
+		Messages: []Message{
+			{Role: RoleSystem, Content: sysPrompt},
+			{Role: RoleUser, Content: cursorPrompt},
+		},
+		JSONMode:    true,
+		Temperature: 0.1,
+	})
+	if err != nil {
+		t.Fatalf("Stage 3 Bug #4 mock Chat error: %v", err)
+	}
+	if !strings.Contains(respCursor.Message.Content, "RawURLEncoding") || !strings.Contains(respCursor.Message.Content, "repro_cursor_encoding_test.go") {
+		t.Fatalf("expected Bug #4 RawURLEncoding fix even when issue mentions Paginate, got: %s", respCursor.Message.Content)
+	}
+	if strings.Contains(respCursor.Message.Content, "DefaultLimit") || strings.Contains(respCursor.Message.Content, "repro_paginate_limit_test.go") {
+		t.Fatalf("Bug #4 issue mentioning Paginate misrouted to Bug #5: %s", respCursor.Message.Content)
+	}
 }

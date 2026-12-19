@@ -300,17 +300,19 @@ func TestFixer_DemoMockFixesAllSevenSeededOrdergateBugs(t *testing.T) {
 	}
 
 	cases := []struct {
-		num      int
-		citation string
-		wantFile string
+		num            int
+		citation       string
+		wantFile       string
+		wantTestFile   string
+		wantDiffMarker string
 	}{
-		{num: 1, citation: "file:pkg/cache/ttl.go:50-80", wantFile: "pkg/cache/ttl.go"},
-		{num: 2, citation: "file:pkg/cache/ttl.go:90-97", wantFile: "pkg/cache/ttl.go"},
-		{num: 3, citation: "file:pkg/webhook/verify.go:27-50", wantFile: "pkg/webhook/verify.go"},
-		{num: 4, citation: "file:pkg/pagination/cursor.go:18-43", wantFile: "pkg/pagination/cursor.go"},
-		{num: 5, citation: "file:pkg/pagination/cursor.go:45-69", wantFile: "pkg/pagination/cursor.go"},
-		{num: 6, citation: "file:pkg/ratelimit/limiter.go:17-29", wantFile: "pkg/ratelimit/limiter.go"},
-		{num: 7, citation: "file:pkg/worker/pool.go:48-89", wantFile: "pkg/worker/pool.go"},
+		{num: 1, citation: "file:pkg/cache/ttl.go:50-80", wantFile: "pkg/cache/ttl.go", wantTestFile: "pkg/cache/repro_ttl_zero_test.go", wantDiffMarker: "!e.expiresAt.IsZero()"},
+		{num: 2, citation: "file:pkg/cache/ttl.go:90-97", wantFile: "pkg/cache/ttl.go", wantTestFile: "pkg/cache/repro_stats_race_test.go", wantDiffMarker: "c.mu.RLock()"},
+		{num: 3, citation: "file:pkg/webhook/verify.go:27-50", wantFile: "pkg/webhook/verify.go", wantTestFile: "pkg/webhook/repro_verify_test.go", wantDiffMarker: "strings.EqualFold(k, SignatureHeader)"},
+		{num: 4, citation: "file:pkg/pagination/cursor.go:18-43", wantFile: "pkg/pagination/cursor.go", wantTestFile: "pkg/pagination/repro_cursor_encoding_test.go", wantDiffMarker: "base64.RawURLEncoding"},
+		{num: 5, citation: "file:pkg/pagination/cursor.go:45-69", wantFile: "pkg/pagination/cursor.go", wantTestFile: "pkg/pagination/repro_paginate_limit_test.go", wantDiffMarker: "limit = DefaultLimit"},
+		{num: 6, citation: "file:pkg/ratelimit/limiter.go:17-29", wantFile: "pkg/ratelimit/limiter.go", wantTestFile: "pkg/ratelimit/repro_low_rpm_test.go", wantDiffMarker: "float64(ratePerMinute) / 60.0"},
+		{num: 7, citation: "file:pkg/worker/pool.go:48-89", wantFile: "pkg/worker/pool.go", wantTestFile: "pkg/worker/repro_cancel_leak_test.go", wantDiffMarker: "case <-ctx.Done():"},
 	}
 
 	runner := sandbox.NewLocalProcessRunner(60 * time.Second)
@@ -350,14 +352,60 @@ func TestFixer_DemoMockFixesAllSevenSeededOrdergateBugs(t *testing.T) {
 				if f == tc.wantFile {
 					hasSource = true
 				}
-				if strings.HasSuffix(f, "_test.go") {
+				if f == tc.wantTestFile {
 					hasTest = true
 				}
 			}
 			if !hasSource || !hasTest {
-				t.Fatalf("issue #%d TouchedFiles = %v, want %q and at least one *_test.go", tc.num, res.Patch.TouchedFiles, tc.wantFile)
+				t.Fatalf("issue #%d TouchedFiles = %v, want %q and %q", tc.num, res.Patch.TouchedFiles, tc.wantFile, tc.wantTestFile)
+			}
+			if !strings.Contains(res.Patch.UnifiedDiff, tc.wantDiffMarker) {
+				t.Fatalf("issue #%d UnifiedDiff missing expected marker %q:\n%s", tc.num, tc.wantDiffMarker, res.Patch.UnifiedDiff)
 			}
 		})
+	}
+}
+
+func TestPreloadWorkspaceFiles_MissingCompanionsDoNotConsumeSlots(t *testing.T) {
+	wsDir := t.TempDir()
+	files := map[string]string{
+		"pkg/a/a.go":          "package a\n",
+		"pkg/a/other_test.go": "package a\n",
+		"pkg/b/b.go":          "package b\n",
+		"pkg/c/c.go":          "package c\n",
+		"pkg/d/d.go":          "package d\n",
+		"pkg/e/e.go":          "package e\n",
+	}
+	for rel, content := range files {
+		full := filepath.Join(wsDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	citations := []string{
+		"file:pkg/a/a.go:1",
+		"file:pkg/b/b.go:1",
+		"file:pkg/c/c.go:1",
+		"file:pkg/d/d.go:1",
+		"file:pkg/e/e.go:1",
+	}
+	loaded := preloadWorkspaceFiles(wsDir, citations)
+	got := make(map[string]bool, len(loaded))
+	for _, pf := range loaded {
+		got[pf.path] = true
+	}
+
+	for want := range files {
+		if !got[want] {
+			t.Fatalf("expected readable file %q to be preloaded, got %v", want, loaded)
+		}
+	}
+	if len(loaded) != maxPreloadedFiles {
+		t.Fatalf("loaded len = %d, want %d", len(loaded), maxPreloadedFiles)
 	}
 }
 

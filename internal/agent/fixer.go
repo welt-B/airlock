@@ -434,23 +434,30 @@ func preloadWorkspaceFiles(wsDir string, citations []string) []preloadedFile {
 	realRoot = filepath.Clean(realRoot)
 
 	seen := make(map[string]bool)
-	var ordered []string
-	addPath := func(rel string) {
-		if len(ordered) >= maxPreloadedFiles || seen[rel] || !isSafeCitationRelPath(rel) {
+	files := make([]preloadedFile, 0, maxPreloadedFiles)
+	tryAddFile := func(rel string) {
+		if len(files) >= maxPreloadedFiles || seen[rel] || !isSafeCitationRelPath(rel) {
 			return
 		}
 		seen[rel] = true
-		ordered = append(ordered, rel)
+		content, ok := readSafeWorkspaceFile(realRoot, rel, maxPreloadedFileBytes)
+		if !ok {
+			return
+		}
+		files = append(files, preloadedFile{path: rel, content: content})
 	}
 
 	var citedDirs []string
 	dirSeen := make(map[string]bool)
 	for _, rawCit := range citations {
+		if len(files) >= maxPreloadedFiles {
+			break
+		}
 		_, relPath, kind, ok := parseCanonicalCitation(strings.TrimSpace(rawCit))
 		if !ok || kind != "file" {
 			continue
 		}
-		addPath(relPath)
+		tryAddFile(relPath)
 
 		dir := filepath.ToSlash(filepath.Dir(filepath.FromSlash(relPath)))
 		if dir != "." && !dirSeen[dir] {
@@ -459,13 +466,13 @@ func preloadWorkspaceFiles(wsDir string, citations []string) []preloadedFile {
 		}
 		if strings.HasSuffix(relPath, ".go") && !strings.HasSuffix(relPath, "_test.go") {
 			companion := strings.TrimSuffix(relPath, ".go") + "_test.go"
-			addPath(companion)
+			tryAddFile(companion)
 		}
 	}
 
 	// Include remaining companion *_test.go files in cited packages up to cap.
 	for _, dir := range citedDirs {
-		if len(ordered) >= maxPreloadedFiles {
+		if len(files) >= maxPreloadedFiles {
 			break
 		}
 		absDir, ok := resolveSafeWorkspaceDir(realRoot, dir)
@@ -487,18 +494,13 @@ func preloadWorkspaceFiles(wsDir string, citations []string) []preloadedFile {
 		}
 		sort.Strings(tests)
 		for _, tp := range tests {
-			addPath(tp)
+			if len(files) >= maxPreloadedFiles {
+				break
+			}
+			tryAddFile(tp)
 		}
 	}
 
-	files := make([]preloadedFile, 0, len(ordered))
-	for _, rel := range ordered {
-		content, ok := readSafeWorkspaceFile(realRoot, rel, maxPreloadedFileBytes)
-		if !ok {
-			continue
-		}
-		files = append(files, preloadedFile{path: rel, content: content})
-	}
 	return files
 }
 
