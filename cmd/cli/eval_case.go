@@ -46,6 +46,7 @@ type EvalCaseSpec struct {
 	AutoDecision  string         `json:"auto_decision,omitempty"`
 	LLMMode       string         `json:"llm_mode,omitempty"`
 	EnableCodeFix bool           `json:"enable_code_fix,omitempty"`
+	SandboxMode   string         `json:"sandbox_mode,omitempty"`
 }
 
 // EvalCaseOutput records the terminal outcome, telemetry, and HITL airlock
@@ -139,6 +140,19 @@ func RunEvalCase(ctx context.Context, spec EvalCaseSpec, cfg *config.Config) (*E
 	case evalLLMModeMock, evalLLMModeLive:
 	default:
 		return nil, fmt.Errorf("eval-case: invalid llm_mode %q (expected mock or live)", spec.LLMMode)
+	}
+
+	sandboxMode := strings.ToLower(strings.TrimSpace(spec.SandboxMode))
+	if sandboxMode == "" {
+		sandboxMode = strings.ToLower(strings.TrimSpace(cfg.SandboxMode))
+	}
+	if sandboxMode == "" {
+		sandboxMode = config.SandboxModeAuto
+	}
+	switch sandboxMode {
+	case config.SandboxModeDocker, config.SandboxModeLocal, config.SandboxModeAuto:
+	default:
+		return nil, fmt.Errorf("eval-case: invalid sandbox_mode %q (expected docker, local, or auto)", sandboxMode)
 	}
 
 	tmpDir, err := os.MkdirTemp("", "airlock-eval-*")
@@ -235,10 +249,6 @@ func RunEvalCase(ctx context.Context, spec EvalCaseSpec, cfg *config.Config) (*E
 	enableCodeFix := spec.EnableCodeFix || cfg.EnableCodeFix
 	var fixer *agent.Fixer
 	if enableCodeFix {
-		sandboxMode := cfg.SandboxMode
-		if strings.TrimSpace(sandboxMode) == "" {
-			sandboxMode = config.SandboxModeAuto
-		}
 		runner, err := sandbox.NewRunner(sandboxMode, cfg.SandboxImage, cfg.SandboxTimeout)
 		if err != nil {
 			return nil, fmt.Errorf("eval-case: init sandbox runner: %w", err)

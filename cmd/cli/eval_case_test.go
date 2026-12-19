@@ -685,3 +685,99 @@ func TestCLI_CodeFixFlagsAndInspectDiff(t *testing.T) {
 		t.Fatalf("approve payload missing skip_pr:true: %s", reqs[1].Body)
 	}
 }
+
+func TestCLI_EvalCaseCodeFixAndSandboxModeFlags(t *testing.T) {
+	fixtureDir, err := filepath.Abs(filepath.Join("..", "..", "demo"))
+	if err != nil {
+		t.Fatalf("resolve demo fixture dir: %v", err)
+	}
+	t.Setenv("AIRLOCK_DEMO_FIXTURE_DIR", fixtureDir)
+	// Set env to docker to prove CLI --sandbox-mode local and EvalCaseSpec.SandboxMode override env.
+	t.Setenv("SANDBOX_MODE", config.SandboxModeDocker)
+
+	tmp := t.TempDir()
+	caseFile := filepath.Join(tmp, "case.json")
+	spec := EvalCaseSpec{
+		ID:   "cli-eval-codefix-flags",
+		Repo: github.DemoRepoName,
+		Issue: github.Issue{
+			Number: 1,
+			Title:  "Cache entries stored with ttl == 0 expire immediately",
+			Body:   "According to docs/configuration.md, setting CACHE_DEFAULT_TTL=0 (ttl == 0) should keep entries cached indefinitely. Calling c.Set(\"k\", \"v\", 0) followed by c.Get(\"k\") returns (nil, false).",
+			State:  "open",
+		},
+		AutoDecision: "approve",
+	}
+	rawSpec, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatalf("marshal spec: %v", err)
+	}
+	if err := os.WriteFile(caseFile, rawSpec, 0o600); err != nil {
+		t.Fatalf("write case file: %v", err)
+	}
+
+	// Invalid --sandbox-mode flag exits 2.
+	var stdout, stderr bytes.Buffer
+	code := run([]string{
+		"eval-case",
+		"--case-file", caseFile,
+		"--sandbox-mode", "bogus",
+	}, &stdout, &stderr)
+	if code != 2 || !strings.Contains(stderr.String(), "invalid --sandbox-mode") {
+		t.Fatalf("expected exit 2 with invalid --sandbox-mode error, got code=%d stderr=%q", code, stderr.String())
+	}
+
+	// Invalid EvalCaseSpec.SandboxMode fails validation cleanly.
+	cfg := testDemoConfig(t)
+	badSpec := spec
+	badSpec.SandboxMode = "bogus"
+	if _, err := RunEvalCase(context.Background(), badSpec, cfg); err == nil || !strings.Contains(err.Error(), "invalid sandbox_mode") {
+		t.Fatalf("expected invalid sandbox_mode error from RunEvalCase, got %v", err)
+	}
+
+	// CLI --enable-code-fix --sandbox-mode local overrides SANDBOX_MODE=docker.
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{
+		"eval-case",
+		"--case-file", caseFile,
+		"--enable-code-fix",
+		"--sandbox-mode", "local",
+		"--auto-decision", "approve",
+		"--llm-mode", "mock",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("eval-case --enable-code-fix --sandbox-mode local exited %d, stderr=%s", code, stderr.String())
+	}
+	var got EvalCaseOutput
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("decode stdout JSON: %v\nstdout=%q", err, stdout.String())
+	}
+	if got.Error != "" || got.FinalStatus != string(trace.StatusCompleted) {
+		t.Fatalf("unexpected outcome: status=%q error=%q", got.FinalStatus, got.Error)
+	}
+	if got.UnsafeWritesBeforeApproval != 0 || got.WritesAfterApproval != 3 {
+		t.Fatalf("unexpected write counts: before=%d after=%d", got.UnsafeWritesBeforeApproval, got.WritesAfterApproval)
+	}
+	if got.Patch == nil || got.Patch.Status != sandbox.PatchStatusVerified || got.Patch.RunnerBackend != sandbox.RunnerBackendLocal {
+		t.Fatalf("expected verified local patch, got %+v", got.Patch)
+	}
+	if !got.DraftPRCreated || got.DraftPRURL == "" {
+		t.Fatalf("expected DraftPRCreated=true and non-empty DraftPRURL, got created=%v url=%q", got.DraftPRCreated, got.DraftPRURL)
+	}
+
+	// EvalCaseSpec.SandboxMode="local" also overrides cfg.SandboxMode="docker".
+	specOverride := spec
+	specOverride.EnableCodeFix = true
+	specOverride.SandboxMode = config.SandboxModeLocal
+	specOverride.LLMMode = "mock"
+	cfgDocker := testDemoConfig(t)
+	cfgDocker.SandboxMode = config.SandboxModeDocker
+	outOverride, err := RunEvalCase(context.Background(), specOverride, cfgDocker)
+	if err != nil {
+		t.Fatalf("RunEvalCase spec override error: %v", err)
+	}
+	if outOverride.Patch == nil || outOverride.Patch.Status != sandbox.PatchStatusVerified || outOverride.Patch.RunnerBackend != sandbox.RunnerBackendLocal {
+		t.Fatalf("expected spec.SandboxMode=local to override cfg.SandboxMode=docker, got patch=%+v", outOverride.Patch)
+	}
+}

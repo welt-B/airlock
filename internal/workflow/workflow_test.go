@@ -1061,6 +1061,79 @@ func (f *funcChatClient) Chat(ctx context.Context, req llm.ChatRequest) (*llm.Ch
 	return f.fn(ctx, req)
 }
 
+type blockingCancelRunner struct {
+	started chan struct{}
+	once    sync.Once
+}
+
+func (r *blockingCancelRunner) Backend() string { return sandbox.RunnerBackendLocal }
+
+func (r *blockingCancelRunner) RunTests(ctx context.Context, _ string, _ ...string) (*sandbox.TestRunResult, error) {
+	r.once.Do(func() { close(r.started) })
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestWorkflow_ExternalCancelDuringStage3RecordsCancelledNotFailed(t *testing.T) {
+	h := newWorkflowTestHarness(t)
+	mockLLM := llm.NewRuleBasedDemoMock()
+	runner := &blockingCancelRunner{started: make(chan struct{})}
+	fixer := agent.NewFixer(mockLLM, runner, h.trace)
+	acts := h.activitiesWithFixer(mockLLM, fixer)
+
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	env.SetTestTimeout(30 * time.Second)
+	env.RegisterWorkflow(IssueResolutionWorkflow)
+	env.RegisterActivity(acts)
+
+	var (
+		wfID       string
+		sawTesting bool
+	)
+	env.RegisterDelayedCallback(func() {
+		snap := queryState(t, env)
+		wfID = snap.WorkflowID
+		sawTesting = snap.Status == trace.StatusTestingFix
+		env.CancelWorkflow()
+	}, 2*time.Second)
+
+	env.ExecuteWorkflow(IssueResolutionWorkflow, WorkflowInput{
+		Repo:          github.DemoRepoName,
+		IssueNumber:   1,
+		EnableCodeFix: true,
+	})
+
+	if !env.IsWorkflowCompleted() {
+		t.Fatalf("expected workflow to complete cleanly after Stage 3 cancellation")
+	}
+	if !sawTesting {
+		t.Fatalf("expected workflow to be in TESTING_FIX when cancelled")
+	}
+	err := env.GetWorkflowError()
+	if !temporal.IsCanceledError(err) {
+		t.Fatalf("expected CanceledError from CancelWorkflow during Stage 3, got: %v", err)
+	}
+
+	run, err := h.trace.GetRun(context.Background(), wfID)
+	if err != nil {
+		t.Fatalf("trace.GetRun(%q): %v", wfID, err)
+	}
+	if run.Status != trace.StatusCancelled {
+		t.Fatalf("persisted status = %q, want CANCELLED (must not be FAILED)", run.Status)
+	}
+	if got := h.countConsumedNonces(t); got != 0 {
+		t.Fatalf("expected zero consumed nonces on Stage 3 cancel, got %d", got)
+	}
+	prs, err := h.provider.ListPullRequests(context.Background(), github.DemoRepoName)
+	if err != nil {
+		t.Fatalf("ListPullRequests: %v", err)
+	}
+	if len(prs) != 0 {
+		t.Fatalf("expected zero draft PRs on Stage 3 cancel, got %+v", prs)
+	}
+}
+
 func TestWorkflow_ExternalCancelWorkflowTerminatesCleanlyWithZeroWrites(t *testing.T) {
 	h := newWorkflowTestHarness(t)
 	acts := h.activities(llm.NewRuleBasedDemoMock())

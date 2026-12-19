@@ -96,6 +96,21 @@ func IssueResolutionWorkflow(ctx workflow.Context, in WorkflowInput) (*WorkflowR
 		}).Get(discCtx, nil)
 	}
 
+	recordExternalCancel := func(round int, note string) {
+		state.Status = trace.StatusCancelled
+		// Detach from the cancelled workflow context so SQLite still records
+		// CANCELLED before we propagate the cancellation error to Temporal.
+		discCtx, cancelDisc := workflow.NewDisconnectedContext(activityCtx)
+		defer cancelDisc()
+		_ = workflow.ExecuteActivity(discCtx, (*Activities).RecordDecisionAndStatusActivity, RecordDecisionInput{
+			WorkflowID:    wfID,
+			Decision:      ApprovalDecision{Action: ActionCancel, Feedback: "workflow externally cancelled"},
+			Status:        trace.StatusCancelled,
+			RevisionRound: round,
+			Note:          note,
+		}).Get(discCtx, nil)
+	}
+
 	// Stage 1: Fetch context, persist initial workflow_runs row, and index Hybrid RAG.
 	var prep PrepareContextOutput
 	if err := workflow.ExecuteActivity(activityCtx, (*Activities).PrepareContextActivity, PrepareContextInput{
@@ -198,6 +213,17 @@ func IssueResolutionWorkflow(ctx workflow.Context, in WorkflowInput) (*WorkflowR
 				PriorTotalTokens: totalTokens,
 			}).Get(sandboxActivityCtx, &fixRes)
 			if fixErr != nil {
+				// Preserve external cancellation as CANCELLED instead of misclassifying
+				// it as a soft sandbox failure or calling RecordHITLGateActivity on a
+				// cancelled context (which would overwrite status to FAILED). Activity
+				// timeouts with ctx.Err() == nil still degrade gracefully.
+				if ctx.Err() != nil || temporal.IsCanceledError(fixErr) {
+					recordExternalCancel(revisionRound, "workflow externally cancelled during stage 3")
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					return nil, fixErr
+				}
 				logger.Warn("stage 3 sandbox fix failed; degrading to awaiting approval", "error", fixErr)
 				failed := sandbox.PatchProposal{
 					Status:        sandbox.PatchStatusFailed,
@@ -242,18 +268,7 @@ func IssueResolutionWorkflow(ctx workflow.Context, in WorkflowInput) (*WorkflowR
 
 		decision, timedOut, waitErr := waitForApprovalDecision(ctx, sigCh, approvalTimeout, logger)
 		if waitErr != nil {
-			state.Status = trace.StatusCancelled
-			// Detach from the cancelled workflow context so SQLite still records
-			// CANCELLED before we propagate the cancellation error to Temporal.
-			discCtx, cancelDisc := workflow.NewDisconnectedContext(activityCtx)
-			_ = workflow.ExecuteActivity(discCtx, (*Activities).RecordDecisionAndStatusActivity, RecordDecisionInput{
-				WorkflowID:    wfID,
-				Decision:      ApprovalDecision{Action: ActionCancel, Feedback: "workflow externally cancelled"},
-				Status:        trace.StatusCancelled,
-				RevisionRound: revisionRound,
-				Note:          "workflow externally cancelled",
-			}).Get(discCtx, nil)
-			cancelDisc()
+			recordExternalCancel(revisionRound, "workflow externally cancelled")
 			return nil, waitErr
 		}
 

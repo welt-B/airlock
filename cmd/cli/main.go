@@ -531,6 +531,7 @@ func runEvalCaseCmd(args []string, stdout, stderr io.Writer) int {
 	autoDecision := fs.String("auto-decision", "", "Optional override: approve, cancel, or none")
 	llmMode := fs.String("llm-mode", "", "Optional override: mock or live")
 	enableCodeFix := fs.Bool("enable-code-fix", false, "Optional override: enable Stage 3 sandboxed code fix")
+	sandboxMode := fs.String("sandbox-mode", "", "Optional override: docker, local, or auto")
 	if code, done := parseFlags(fs, args); done {
 		return code
 	}
@@ -557,6 +558,7 @@ func runEvalCaseCmd(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	var flagErr error
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "auto-decision":
@@ -566,8 +568,21 @@ func runEvalCaseCmd(args []string, stdout, stderr io.Writer) int {
 		case "enable-code-fix":
 			spec.EnableCodeFix = *enableCodeFix
 			cfg.EnableCodeFix = *enableCodeFix
+		case "sandbox-mode":
+			mode := strings.ToLower(strings.TrimSpace(*sandboxMode))
+			switch mode {
+			case config.SandboxModeDocker, config.SandboxModeLocal, config.SandboxModeAuto:
+				spec.SandboxMode = mode
+				cfg.SandboxMode = mode
+			default:
+				flagErr = fmt.Errorf("invalid --sandbox-mode %q (expected docker, local, or auto)", *sandboxMode)
+			}
 		}
 	})
+	if flagErr != nil {
+		fmt.Fprintf(stderr, "airlock eval-case: %v\n", flagErr)
+		return 2
+	}
 
 	out, err := RunEvalCase(context.Background(), spec, cfg)
 	if err != nil {
