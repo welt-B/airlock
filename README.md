@@ -315,8 +315,8 @@ Point a GitHub repository webhook at `POST https://<your-host>/webhooks/github`:
 | Method & Path | Purpose |
 | --- | --- |
 | `GET /` | Embedded vanilla HTML/CSS/JS Approval & Trace Console (CSP-hardened, unified diff viewer) |
-| `GET /healthz` | Liveness probe returning `{"status":"ok","mode":"demo\|github","enable_code_fix":bool}` |
-| `GET /api/demo/issues` | Selectable demo issues for the console |
+| `GET /healthz` | Liveness probe returning `{"status":"ok","mode":"demo\|github"}` |
+| `GET /api/demo/issues` | Selectable demo issues for the console, returning `{"repo":"...","issues":[...],"enable_code_fix":bool}` |
 | `GET /api/runs` | List workflow runs (`?status=...&limit=...`) |
 | `POST /api/runs` | Start `IssueResolutionWorkflow` (`{"repo":"owner/name","issue_number":1,"enable_code_fix":true}`) |
 | `GET /api/runs/{workflow_id}` | Run detail, proposal/patch/decision/draft_pr JSON, and timeout-bounded TTL-cached issue context |
