@@ -18,6 +18,7 @@ import (
 	"github.com/airlock-dev/airlock/internal/llm"
 	"github.com/airlock-dev/airlock/internal/mcp"
 	"github.com/airlock-dev/airlock/internal/rag"
+	"github.com/airlock-dev/airlock/internal/sandbox"
 	"github.com/airlock-dev/airlock/internal/store"
 	"github.com/airlock-dev/airlock/internal/trace"
 )
@@ -674,6 +675,390 @@ func TestWorkflow_MaxRevisionRoundsExhaustedClosesWithoutWrites(t *testing.T) {
 	if got := h.countConsumedNonces(t); got != 0 {
 		t.Fatalf("consumed nonces = %d, want 0", got)
 	}
+}
+
+func (h *workflowTestHarness) activitiesWithFixer(chat llm.ChatClient, fixer *agent.Fixer) *Activities {
+	return NewActivities(ActivityDeps{
+		Provider:       h.provider,
+		RAG:            h.rag,
+		Investigator:   agent.NewInvestigator(chat, h.trace, agent.BudgetConfig{}),
+		Fixer:          fixer,
+		TokenManager:   h.tokens,
+		Trace:          h.trace,
+		WriteTokenTTL:  5 * time.Minute,
+		MaxFixAttempts: 3,
+	})
+}
+
+func registerWhenAwaiting(t *testing.T, env *testsuite.TestWorkflowEnvironment, fn func(WorkflowStateSnapshot)) {
+	t.Helper()
+	var poll func()
+	poll = func() {
+		if env.IsWorkflowCompleted() {
+			return
+		}
+		snap := queryState(t, env)
+		if snap.Status == trace.StatusInvestigating || snap.Status == trace.StatusTestingFix {
+			env.RegisterDelayedCallback(poll, 2*time.Second)
+			return
+		}
+		fn(snap)
+	}
+	env.RegisterDelayedCallback(poll, 2*time.Second)
+}
+
+func TestWorkflow_Stage3VerifiedPatchCreatesDraftPROnApproveAndHonorsSkipPR(t *testing.T) {
+	t.Run("approve_with_pr", func(t *testing.T) {
+		h := newWorkflowTestHarness(t)
+		mockLLM := llm.NewRuleBasedDemoMock()
+		fixer := agent.NewFixer(mockLLM, sandbox.NewLocalProcessRunner(60*time.Second), h.trace)
+		acts := h.activitiesWithFixer(mockLLM, fixer)
+
+		var suite testsuite.WorkflowTestSuite
+		env := suite.NewTestWorkflowEnvironment()
+		env.SetTestTimeout(2 * time.Minute)
+		env.RegisterWorkflow(IssueResolutionWorkflow)
+		env.RegisterActivity(acts)
+
+		var (
+			snapAtAirlock     WorkflowStateSnapshot
+			commentsAtAirlock int
+			labelsAtAirlock   int
+			prsAtAirlock      int
+			noncesAtAirlock   int
+		)
+		registerWhenAwaiting(t, env, func(snap WorkflowStateSnapshot) {
+			snapAtAirlock = snap
+			comments, err := h.provider.ListIssueComments(context.Background(), github.DemoRepoName, 1)
+			if err != nil {
+				t.Errorf("ListIssueComments before approve: %v", err)
+			}
+			commentsAtAirlock = len(comments)
+			iss, err := h.provider.GetIssue(context.Background(), github.DemoRepoName, 1)
+			if err != nil {
+				t.Errorf("GetIssue before approve: %v", err)
+			}
+			labelsAtAirlock = len(iss.Labels)
+			prs, err := h.provider.ListPullRequests(context.Background(), github.DemoRepoName)
+			if err != nil {
+				t.Errorf("ListPullRequests before approve: %v", err)
+			}
+			prsAtAirlock = len(prs)
+			noncesAtAirlock = h.countConsumedNonces(t)
+
+			env.SignalWorkflow(SignalApprovalDecision, ApprovalDecision{
+				Action:   ActionApprove,
+				Reviewer: "maintainer-alice",
+			})
+		})
+
+		env.ExecuteWorkflow(IssueResolutionWorkflow, WorkflowInput{
+			Repo:          github.DemoRepoName,
+			IssueNumber:   1,
+			EnableCodeFix: true,
+		})
+
+		if err := env.GetWorkflowError(); err != nil {
+			t.Fatalf("workflow error: %v", err)
+		}
+		var res WorkflowResult
+		if err := env.GetWorkflowResult(&res); err != nil {
+			t.Fatalf("GetWorkflowResult: %v", err)
+		}
+
+		if snapAtAirlock.Status != trace.StatusAwaitingApproval || snapAtAirlock.Patch == nil || snapAtAirlock.Patch.Status != sandbox.PatchStatusVerified {
+			t.Fatalf("expected AWAITING_APPROVAL with verified patch, got status=%q patch=%+v", snapAtAirlock.Status, snapAtAirlock.Patch)
+		}
+		if commentsAtAirlock != 0 || labelsAtAirlock != 0 || prsAtAirlock != 0 || noncesAtAirlock != 0 {
+			t.Fatalf("expected zero external writes before approval, got comments=%d labels=%d prs=%d nonces=%d",
+				commentsAtAirlock, labelsAtAirlock, prsAtAirlock, noncesAtAirlock)
+		}
+		if !res.CommentPosted || !res.DraftPRCreated || res.DraftPRURL == "" {
+			t.Fatalf("expected CommentPosted=true, DraftPRCreated=true, and non-empty DraftPRURL, got %+v", res)
+		}
+		if res.Patch == nil || res.Patch.Status != sandbox.PatchStatusVerified || strings.TrimSpace(res.Patch.UnifiedDiff) == "" {
+			t.Fatalf("expected verified patch with unified diff in result, got %+v", res.Patch)
+		}
+		if got := h.countConsumedNonces(t); got != 3 {
+			t.Fatalf("consumed nonces = %d, want 3 (comment + labels + draft PR)", got)
+		}
+
+		prs, err := h.provider.ListPullRequests(context.Background(), github.DemoRepoName)
+		if err != nil {
+			t.Fatalf("ListPullRequests after approve: %v", err)
+		}
+		if len(prs) != 1 || !prs[0].Draft || prs[0].HTMLURL != res.DraftPRURL {
+			t.Fatalf("expected 1 persisted draft PR matching %q, got %+v", res.DraftPRURL, prs)
+		}
+
+		run, err := h.trace.GetRun(context.Background(), res.WorkflowID)
+		if err != nil {
+			t.Fatalf("trace.GetRun: %v", err)
+		}
+		if run.Status != trace.StatusCompleted || strings.TrimSpace(run.PatchJSON) == "" {
+			t.Fatalf("expected COMPLETED run with persisted patch_json, got status=%q patch_len=%d", run.Status, len(run.PatchJSON))
+		}
+	})
+
+	t.Run("approve_skip_pr", func(t *testing.T) {
+		h := newWorkflowTestHarness(t)
+		mockLLM := llm.NewRuleBasedDemoMock()
+		fixer := agent.NewFixer(mockLLM, sandbox.NewLocalProcessRunner(60*time.Second), h.trace)
+		acts := h.activitiesWithFixer(mockLLM, fixer)
+
+		var suite testsuite.WorkflowTestSuite
+		env := suite.NewTestWorkflowEnvironment()
+		env.SetTestTimeout(2 * time.Minute)
+		env.RegisterWorkflow(IssueResolutionWorkflow)
+		env.RegisterActivity(acts)
+
+		registerWhenAwaiting(t, env, func(_ WorkflowStateSnapshot) {
+			env.SignalWorkflow(SignalApprovalDecision, ApprovalDecision{
+				Action:   ActionApprove,
+				Reviewer: "maintainer-bob",
+				SkipPR:   true,
+			})
+		})
+
+		env.ExecuteWorkflow(IssueResolutionWorkflow, WorkflowInput{
+			Repo:          github.DemoRepoName,
+			IssueNumber:   1,
+			EnableCodeFix: true,
+		})
+
+		if err := env.GetWorkflowError(); err != nil {
+			t.Fatalf("workflow error: %v", err)
+		}
+		var res WorkflowResult
+		if err := env.GetWorkflowResult(&res); err != nil {
+			t.Fatalf("GetWorkflowResult: %v", err)
+		}
+		if !res.CommentPosted || res.DraftPRCreated || res.DraftPRURL != "" {
+			t.Fatalf("expected comment posted with zero draft PR when SkipPR=true, got %+v", res)
+		}
+		prs, err := h.provider.ListPullRequests(context.Background(), github.DemoRepoName)
+		if err != nil {
+			t.Fatalf("ListPullRequests: %v", err)
+		}
+		if len(prs) != 0 {
+			t.Fatalf("expected 0 draft PRs when SkipPR=true, got %+v", prs)
+		}
+		if got := h.countConsumedNonces(t); got != 2 {
+			t.Fatalf("consumed nonces = %d, want 2 (comment + labels only)", got)
+		}
+	})
+
+	t.Run("failed_fix_degrades_gracefully", func(t *testing.T) {
+		h := newWorkflowTestHarness(t)
+		investMock := llm.NewRuleBasedDemoMock()
+		failingFixLLM := llm.NewMockClient(
+			llm.MockTurn{Message: llm.Message{Role: llm.RoleAssistant, Content: `not json`}},
+			llm.MockTurn{Message: llm.Message{Role: llm.RoleAssistant, Content: `{"explanation":"bad","edits":[]}`}},
+			llm.MockTurn{Message: llm.Message{Role: llm.RoleAssistant, Content: `still broken`}},
+		)
+		fixer := agent.NewFixer(failingFixLLM, sandbox.NewLocalProcessRunner(60*time.Second), h.trace)
+		acts := h.activitiesWithFixer(investMock, fixer)
+
+		var suite testsuite.WorkflowTestSuite
+		env := suite.NewTestWorkflowEnvironment()
+		env.SetTestTimeout(2 * time.Minute)
+		env.RegisterWorkflow(IssueResolutionWorkflow)
+		env.RegisterActivity(acts)
+
+		var snapAtAirlock WorkflowStateSnapshot
+		registerWhenAwaiting(t, env, func(snap WorkflowStateSnapshot) {
+			snapAtAirlock = snap
+			env.SignalWorkflow(SignalApprovalDecision, ApprovalDecision{
+				Action:   ActionApprove,
+				Reviewer: "maintainer-carol",
+			})
+		})
+
+		env.ExecuteWorkflow(IssueResolutionWorkflow, WorkflowInput{
+			Repo:          github.DemoRepoName,
+			IssueNumber:   1,
+			EnableCodeFix: true,
+		})
+
+		if err := env.GetWorkflowError(); err != nil {
+			t.Fatalf("expected failed fix to degrade gracefully, got workflow error: %v", err)
+		}
+		var res WorkflowResult
+		if err := env.GetWorkflowResult(&res); err != nil {
+			t.Fatalf("GetWorkflowResult: %v", err)
+		}
+		if snapAtAirlock.Status != trace.StatusAwaitingApproval || snapAtAirlock.Patch == nil || snapAtAirlock.Patch.Status != sandbox.PatchStatusFailed {
+			t.Fatalf("expected AWAITING_APPROVAL with failed patch, got status=%q patch=%+v", snapAtAirlock.Status, snapAtAirlock.Patch)
+		}
+		if snapAtAirlock.Patch.Attempts != 3 {
+			t.Fatalf("expected 3 failed attempts, got %d", snapAtAirlock.Patch.Attempts)
+		}
+		if !res.CommentPosted || res.DraftPRCreated || res.DraftPRURL != "" {
+			t.Fatalf("expected comment/labels without draft PR on failed patch, got %+v", res)
+		}
+		prs, err := h.provider.ListPullRequests(context.Background(), github.DemoRepoName)
+		if err != nil {
+			t.Fatalf("ListPullRequests: %v", err)
+		}
+		if len(prs) != 0 {
+			t.Fatalf("expected 0 draft PRs when patch failed, got %+v", prs)
+		}
+	})
+}
+
+type countingPassRunner struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (r *countingPassRunner) Backend() string { return sandbox.RunnerBackendLocal }
+
+func (r *countingPassRunner) RunTests(context.Context, string, ...string) (*sandbox.TestRunResult, error) {
+	r.mu.Lock()
+	r.calls++
+	r.mu.Unlock()
+	return &sandbox.TestRunResult{
+		Passed:     true,
+		ExitCode:   0,
+		Output:     "ok  github.com/airlock-dev/ordergate/pkg/cache 0.01s",
+		Backend:    sandbox.RunnerBackendLocal,
+		DurationMs: 10,
+	}, nil
+}
+
+func (r *countingPassRunner) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls
+}
+
+func TestWorkflow_RevisionLoopRerunsStage3AndClearsStalePatch(t *testing.T) {
+	h := newWorkflowTestHarness(t)
+	const (
+		fbRerun = "Re-run the fix loop after double-checking edge cases."
+		fbFlip  = "Wait, re-check if we even need a code fix here."
+	)
+	baseMock := llm.NewRuleBasedDemoMock()
+	flippingChat := &funcChatClient{
+		fn: func(ctx context.Context, req llm.ChatRequest) (*llm.ChatResponse, error) {
+			for _, m := range req.Messages {
+				if strings.Contains(m.Content, fbFlip) {
+					raw, _ := json.Marshal(agent.TriageProposal{
+						Category:        "needs_info",
+						Summary:         "Reviewer indicated this needs clarification rather than a patch.",
+						Citations:       []string{"issue:#1"},
+						SuggestedLabels: []string{"needs-info"},
+						DraftComment:    "Could you confirm expected behavior for ttl=0?",
+						NeedsCodeFix:    false,
+					})
+					return &llm.ChatResponse{
+						Message: llm.Message{Role: llm.RoleAssistant, Content: string(raw)},
+						Usage:   llm.Usage{PromptTokens: 100, CompletionTokens: 30, TotalTokens: 130},
+					}, nil
+				}
+			}
+			return baseMock.Chat(ctx, req)
+		},
+	}
+	runner := &countingPassRunner{}
+	fixer := agent.NewFixer(baseMock, runner, h.trace)
+	acts := h.activitiesWithFixer(flippingChat, fixer)
+
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	env.SetTestTimeout(30 * time.Second)
+	env.RegisterWorkflow(IssueResolutionWorkflow)
+	env.RegisterActivity(acts)
+
+	var round0Snap, round1Snap, round2Snap WorkflowStateSnapshot
+	var waitForRound func(targetRound int, onReady func(WorkflowStateSnapshot))
+	waitForRound = func(targetRound int, onReady func(WorkflowStateSnapshot)) {
+		registerWhenAwaiting(t, env, func(snap WorkflowStateSnapshot) {
+			if snap.RevisionRound < targetRound {
+				waitForRound(targetRound, onReady)
+				return
+			}
+			onReady(snap)
+		})
+	}
+
+	waitForRound(0, func(snap0 WorkflowStateSnapshot) {
+		round0Snap = snap0
+		env.SignalWorkflow(SignalApprovalDecision, ApprovalDecision{
+			Action:   ActionRejectWithFeedback,
+			Reviewer: "reviewer-dan",
+			Feedback: fbRerun,
+		})
+		waitForRound(1, func(snap1 WorkflowStateSnapshot) {
+			round1Snap = snap1
+			env.SignalWorkflow(SignalApprovalDecision, ApprovalDecision{
+				Action:   ActionRejectWithFeedback,
+				Reviewer: "reviewer-dan",
+				Feedback: fbFlip,
+			})
+			waitForRound(2, func(snap2 WorkflowStateSnapshot) {
+				round2Snap = snap2
+				env.SignalWorkflow(SignalApprovalDecision, ApprovalDecision{
+					Action:   ActionApprove,
+					Reviewer: "reviewer-dan",
+				})
+			})
+		})
+	})
+
+	env.ExecuteWorkflow(IssueResolutionWorkflow, WorkflowInput{
+		Repo:          github.DemoRepoName,
+		IssueNumber:   1,
+		EnableCodeFix: true,
+	})
+
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	var res WorkflowResult
+	if err := env.GetWorkflowResult(&res); err != nil {
+		t.Fatalf("GetWorkflowResult: %v", err)
+	}
+	if round0Snap.Patch == nil || round0Snap.Patch.Status != sandbox.PatchStatusVerified {
+		t.Fatalf("expected round 0 verified patch, got %+v", round0Snap.Patch)
+	}
+	if round1Snap.Patch == nil || round1Snap.Patch.Status != sandbox.PatchStatusVerified {
+		t.Fatalf("expected round 1 re-run verified patch, got %+v", round1Snap.Patch)
+	}
+	if got := runner.count(); got != 2 {
+		t.Fatalf("expected Stage 3 runner to run exactly 2 times (round 0 and round 1, skipped round 2), got %d", got)
+	}
+	if round2Snap.Patch != nil {
+		t.Fatalf("expected stale patch cleared on round 2 when NeedsCodeFix=false, got %+v", round2Snap.Patch)
+	}
+	if res.Patch != nil || res.DraftPRCreated {
+		t.Fatalf("expected nil Patch and DraftPRCreated=false in final result, got patch=%+v pr=%v", res.Patch, res.DraftPRCreated)
+	}
+	run, err := h.trace.GetRun(context.Background(), res.WorkflowID)
+	if err != nil {
+		t.Fatalf("trace.GetRun: %v", err)
+	}
+	if strings.TrimSpace(run.PatchJSON) != "" {
+		t.Fatalf("expected persisted patch_json cleared after NeedsCodeFix flipped false, got %q", run.PatchJSON)
+	}
+	events, err := h.trace.ListEvents(context.Background(), res.WorkflowID)
+	if err != nil {
+		t.Fatalf("trace.ListEvents: %v", err)
+	}
+	for i := 1; i < len(events); i++ {
+		if events[i].StepIndex <= events[i-1].StepIndex {
+			t.Fatalf("non-monotonic StepIndex at [%d]: prev=%d (%s) curr=%d (%s)",
+				i, events[i-1].StepIndex, events[i-1].EventType, events[i].StepIndex, events[i].EventType)
+		}
+	}
+}
+
+type funcChatClient struct {
+	fn func(ctx context.Context, req llm.ChatRequest) (*llm.ChatResponse, error)
+}
+
+func (f *funcChatClient) Chat(ctx context.Context, req llm.ChatRequest) (*llm.ChatResponse, error) {
+	return f.fn(ctx, req)
 }
 
 func TestWorkflow_ExternalCancelWorkflowTerminatesCleanlyWithZeroWrites(t *testing.T) {

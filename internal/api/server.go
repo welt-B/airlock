@@ -26,6 +26,7 @@ import (
 	"github.com/airlock-dev/airlock/internal/agent"
 	"github.com/airlock-dev/airlock/internal/github"
 	"github.com/airlock-dev/airlock/internal/mcp"
+	"github.com/airlock-dev/airlock/internal/sandbox"
 	"github.com/airlock-dev/airlock/internal/trace"
 	"github.com/airlock-dev/airlock/internal/workflow"
 )
@@ -132,24 +133,28 @@ type ServerDeps struct {
 	WebhookSecret     string
 	ApprovalTimeout   time.Duration
 	MaxRevisionRounds int
+	EnableCodeFix     bool
 	MCPReadHandler    http.Handler
 	MCPWriteHandler   http.Handler
 	DemoIssues        []DemoIssueSummary
 }
 
-// RunDetailResponse combines persisted workflow state, parsed proposal and
-// decision payloads, and best-effort issue context from github.Provider.
+// RunDetailResponse combines persisted workflow state, parsed proposal, patch,
+// decision, and Draft PR payloads, plus best-effort issue context from github.Provider.
 type RunDetailResponse struct {
 	Run      *trace.RunRecord           `json:"run"`
 	Proposal *agent.TriageProposal      `json:"proposal,omitempty"`
+	Patch    *sandbox.PatchProposal     `json:"patch,omitempty"`
 	Decision *workflow.ApprovalDecision `json:"decision,omitempty"`
+	DraftPR  *mcp.CreateDraftPROutput   `json:"draft_pr,omitempty"`
 	Issue    *github.Issue              `json:"issue,omitempty"`
 	Comments []github.Comment           `json:"comments"`
 }
 
 type triggerRunRequest struct {
-	Repo        string `json:"repo"`
-	IssueNumber int    `json:"issue_number"`
+	Repo          string `json:"repo"`
+	IssueNumber   int    `json:"issue_number"`
+	EnableCodeFix *bool  `json:"enable_code_fix,omitempty"`
 }
 
 type githubWebhookPayload struct {
@@ -283,8 +288,9 @@ func (s *server) handleDemoIssues(w http.ResponseWriter, _ *http.Request) {
 		repo = github.DemoRepoName
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"repo":   repo,
-		"issues": issues,
+		"repo":            repo,
+		"issues":          issues,
+		"enable_code_fix": s.deps.EnableCodeFix,
 	})
 }
 
@@ -331,7 +337,11 @@ func (s *server) handleTriggerRun(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "issue_number must be positive")
 		return
 	}
-	s.startIssueWorkflow(w, r, req.Repo, req.IssueNumber)
+	enableCodeFix := s.deps.EnableCodeFix
+	if req.EnableCodeFix != nil {
+		enableCodeFix = *req.EnableCodeFix
+	}
+	s.startIssueWorkflow(w, r, req.Repo, req.IssueNumber, enableCodeFix)
 }
 
 func (s *server) handleGetRun(w http.ResponseWriter, r *http.Request) {
@@ -364,10 +374,30 @@ func (s *server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 			resp.Proposal = &prop
 		}
 	}
+	if strings.TrimSpace(run.PatchJSON) != "" {
+		var patch sandbox.PatchProposal
+		if err := json.Unmarshal([]byte(run.PatchJSON), &patch); err == nil {
+			resp.Patch = &patch
+		}
+	}
 	if strings.TrimSpace(run.DecisionJSON) != "" {
 		var dec workflow.ApprovalDecision
 		if err := json.Unmarshal([]byte(run.DecisionJSON), &dec); err == nil {
 			resp.Decision = &dec
+		}
+	}
+	if run.Status == trace.StatusCompleted {
+		if events, err := s.deps.Trace.ListEvents(r.Context(), wfID); err == nil {
+			for i := len(events) - 1; i >= 0; i-- {
+				ev := events[i]
+				if ev.EventType == "write_action" && ev.ToolName == mcp.ActionCreateDraftPR && ev.ErrorText == "" && strings.TrimSpace(ev.OutputJSON) != "" {
+					var pr mcp.CreateDraftPROutput
+					if json.Unmarshal([]byte(ev.OutputJSON), &pr) == nil {
+						resp.DraftPR = &pr
+					}
+					break
+				}
+			}
 		}
 	}
 
@@ -607,10 +637,10 @@ func (s *server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "webhook payload missing valid repository.full_name or issue.number")
 		return
 	}
-	s.startIssueWorkflow(w, r, repo, payload.Issue.Number)
+	s.startIssueWorkflow(w, r, repo, payload.Issue.Number, s.deps.EnableCodeFix)
 }
 
-func (s *server) startIssueWorkflow(w http.ResponseWriter, r *http.Request, repo string, issueNumber int) {
+func (s *server) startIssueWorkflow(w http.ResponseWriter, r *http.Request, repo string, issueNumber int, enableCodeFix bool) {
 	if s.deps.Workflows == nil {
 		writeError(w, http.StatusServiceUnavailable, "workflow client is not configured")
 		return
@@ -621,6 +651,7 @@ func (s *server) startIssueWorkflow(w http.ResponseWriter, r *http.Request, repo
 		IssueNumber:       issueNumber,
 		ApprovalTimeout:   s.deps.ApprovalTimeout,
 		MaxRevisionRounds: s.deps.MaxRevisionRounds,
+		EnableCodeFix:     enableCodeFix,
 	}
 	runID, err := s.deps.Workflows.StartIssueWorkflow(r.Context(), wfID, in)
 	if err != nil {

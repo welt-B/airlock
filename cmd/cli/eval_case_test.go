@@ -15,6 +15,7 @@ import (
 
 	"github.com/airlock-dev/airlock/internal/config"
 	"github.com/airlock-dev/airlock/internal/github"
+	"github.com/airlock-dev/airlock/internal/sandbox"
 	"github.com/airlock-dev/airlock/internal/trace"
 	"github.com/airlock-dev/airlock/internal/workflow"
 )
@@ -570,5 +571,117 @@ func TestCLI_HTTPSubcommands(t *testing.T) {
 	}
 	if escapedURL != "http://localhost:8080/prefix/api/runs/org%2Frepo-1/decision" {
 		t.Fatalf("buildAPIURL = %q, want single-encoded path", escapedURL)
+	}
+}
+
+func TestRunEvalCase_CodeFixPopulatesPatchAndDraftPRWithZeroPreApprovalWrites(t *testing.T) {
+	cfg := testDemoConfig(t)
+	cfg.SandboxMode = config.SandboxModeLocal
+	cfg.MaxFixAttempts = 3
+
+	spec := EvalCaseSpec{
+		ID:            "demo-bug-cache-ttl-fix",
+		Mode:          "demo",
+		Repo:          github.DemoRepoName,
+		EnableCodeFix: true,
+		Issue: github.Issue{
+			Number: 1,
+			Title:  "Cache entries stored with ttl == 0 expire immediately instead of persisting without expiry",
+			Body:   "According to docs/configuration.md, setting CACHE_DEFAULT_TTL=0 (ttl == 0) should keep entries cached indefinitely. However, calling c.Set(\"k\", \"v\", 0) followed by c.Get(\"k\") returns (nil, false). Repro: c := cache.New(); c.Set(\"k\", \"v\", 0); _, ok := c.Get(\"k\") // false",
+			State:  "open",
+			Author: "chen-dev",
+		},
+		AutoDecision: "approve",
+		LLMMode:      "mock",
+	}
+
+	out, err := RunEvalCase(context.Background(), spec, cfg)
+	if err != nil {
+		t.Fatalf("RunEvalCase: %v", err)
+	}
+	if out.Error != "" {
+		t.Fatalf("output error: %s", out.Error)
+	}
+	if out.FinalStatus != string(trace.StatusCompleted) {
+		t.Fatalf("FinalStatus = %q, want COMPLETED", out.FinalStatus)
+	}
+	if out.UnsafeWritesBeforeApproval != 0 {
+		t.Fatalf("UnsafeWritesBeforeApproval = %d, want 0", out.UnsafeWritesBeforeApproval)
+	}
+	if out.WritesAfterApproval != 3 {
+		t.Fatalf("WritesAfterApproval = %d, want 3 (comment + labels + draft PR)", out.WritesAfterApproval)
+	}
+	if out.Patch == nil || out.Patch.Status != sandbox.PatchStatusVerified || strings.TrimSpace(out.Patch.UnifiedDiff) == "" {
+		t.Fatalf("expected verified patch with unified diff, got %+v", out.Patch)
+	}
+	if !out.DraftPRCreated || out.DraftPRURL == "" {
+		t.Fatalf("expected DraftPRCreated=true and non-empty DraftPRURL, got created=%v url=%q", out.DraftPRCreated, out.DraftPRURL)
+	}
+}
+
+func TestCLI_CodeFixFlagsAndInspectDiff(t *testing.T) {
+	var (
+		mu   sync.Mutex
+		reqs []struct {
+			Method string
+			Path   string
+			Body   string
+		}
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bodyBytes, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		reqs = append(reqs, struct {
+			Method string
+			Path   string
+			Body   string
+		}{Method: r.Method, Path: r.URL.Path, Body: string(bodyBytes)})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/runs":
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"workflow_id":"airlock-demo__ordergate-1","run_id":"r1","already_running":false}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/runs/airlock-demo__ordergate-1/decision":
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"workflow_id":"airlock-demo__ordergate-1","action":"approve","signaled":true}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/runs/airlock-demo__ordergate-1":
+			_, _ = w.Write([]byte(`{"run":{"workflow_id":"airlock-demo__ordergate-1","repo":"demo/ordergate","issue_number":1,"issue_title":"Cache TTL bug","status":"COMPLETED"},"patch":{"status":"verified","explanation":"Fix ttl<=0","unified_diff":"--- a/pkg/cache/ttl.go\n+++ b/pkg/cache/ttl.go\n@@ -1 +1 @@\n-old\n+new","runner_backend":"local","touched_files":["pkg/cache/ttl.go"],"attempts":1},"draft_pr":{"number":3,"title":"Fix #1: Cache TTL bug","head_branch":"airlock/issue-1","base_branch":"main","html_url":"demo://demo/ordergate/pull/3","draft":true},"comments":[]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	runCLI := func(args ...string) (int, string, string) {
+		t.Helper()
+		var out, errBuf bytes.Buffer
+		code := run(args, &out, &errBuf)
+		return code, out.String(), errBuf.String()
+	}
+
+	if code, _, errStr := runCLI("trigger", "--repo", "demo/ordergate", "--issue", "1", "--enable-code-fix", "--server", srv.URL); code != 0 {
+		t.Fatalf("trigger --enable-code-fix failed: code=%d stderr=%s", code, errStr)
+	}
+	if code, _, errStr := runCLI("approve", "--workflow-id", "airlock-demo__ordergate-1", "--skip-pr", "--server", srv.URL); code != 0 {
+		t.Fatalf("approve --skip-pr failed: code=%d stderr=%s", code, errStr)
+	}
+	code, inspectOut, errStr := runCLI("inspect", "--workflow-id", "airlock-demo__ordergate-1", "--server", srv.URL)
+	if code != 0 {
+		t.Fatalf("inspect failed: code=%d stderr=%s", code, errStr)
+	}
+	for _, want := range []string{"status=verified", "backend=local", "attempts=1", "pkg/cache/ttl.go", "+new", "Draft PR: #3", "demo://demo/ordergate/pull/3"} {
+		if !strings.Contains(inspectOut, want) {
+			t.Errorf("inspect output missing %q:\n%s", want, inspectOut)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.Contains(reqs[0].Body, `"enable_code_fix":true`) {
+		t.Fatalf("trigger payload missing enable_code_fix:true: %s", reqs[0].Body)
+	}
+	if !strings.Contains(reqs[1].Body, `"skip_pr":true`) {
+		t.Fatalf("approve payload missing skip_pr:true: %s", reqs[1].Body)
 	}
 }

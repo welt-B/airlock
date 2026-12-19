@@ -9,6 +9,7 @@ import (
 	"go.temporal.io/sdk/workflow"
 
 	"github.com/airlock-dev/airlock/internal/agent"
+	"github.com/airlock-dev/airlock/internal/sandbox"
 	"github.com/airlock-dev/airlock/internal/trace"
 )
 
@@ -66,9 +67,17 @@ func IssueResolutionWorkflow(ctx workflow.Context, in WorkflowInput) (*WorkflowR
 			MaximumAttempts: 3,
 		},
 	})
+	// Stage 3 runs its own bounded self-fix loop inside an isolated workspace;
+	// keep MaximumAttempts=1 so Temporal retries never multiply LLM/sandbox runs.
+	sandboxActivityCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		StartToCloseTimeout: 6 * time.Minute,
+		RetryPolicy: &temporal.RetryPolicy{
+			MaximumAttempts: 1,
+		},
+	})
 	// Stage 5 performs external side effects with fresh single-use nonces per
 	// call, so disabling automatic activity retries prevents duplicate comments
-	// if one write succeeds before a subsequent call fails transiently.
+	// or PRs if one write succeeds before a subsequent call fails transiently.
 	writeActivityCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
 		StartToCloseTimeout: 3 * time.Minute,
 		RetryPolicy: &temporal.RetryPolicy{
@@ -103,6 +112,7 @@ func IssueResolutionWorkflow(ctx workflow.Context, in WorkflowInput) (*WorkflowR
 		priorSummary          string
 		reviewerFeedback      string
 		latestProposal        agent.TriageProposal
+		latestPatch           *sandbox.PatchProposal
 		needsManualTriage     bool
 		totalSteps            int
 		totalPromptTokens     int
@@ -113,14 +123,17 @@ func IssueResolutionWorkflow(ctx workflow.Context, in WorkflowInput) (*WorkflowR
 		sigCh                 = workflow.GetSignalChannel(ctx, SignalApprovalDecision)
 	)
 
-	buildResult := func(status trace.RunStatus, commentPosted bool, appliedLabels []string) *WorkflowResult {
+	buildResult := func(status trace.RunStatus, commentPosted bool, appliedLabels []string, draftPRCreated bool, draftPRURL string) *WorkflowResult {
 		return &WorkflowResult{
 			WorkflowID:           wfID,
 			FinalStatus:          string(status),
 			Proposal:             cloneProposal(latestProposal),
+			Patch:                clonePatchPtr(latestPatch),
 			NeedsManualTriage:    needsManualTriage,
 			CommentPosted:        commentPosted,
 			AppliedLabels:        append([]string(nil), appliedLabels...),
+			DraftPRCreated:       draftPRCreated,
+			DraftPRURL:           draftPRURL,
 			RevisionRounds:       revisionRound,
 			StepsUsed:            totalSteps,
 			PromptTokens:         totalPromptTokens,
@@ -162,14 +175,66 @@ func IssueResolutionWorkflow(ctx workflow.Context, in WorkflowInput) (*WorkflowR
 		state.Proposal = &proposalCopy
 		state.NeedsManualTriage = needsManualTriage
 		state.RevisionRound = revisionRound
+
+		// Stage 3: Optional sandboxed code-fix generation and verification.
+		// Any failure degrades gracefully into PatchStatusFailed so Stage 4 HITL
+		// triage still proceeds rather than aborting the workflow.
+		var (
+			clearPersistedPatch bool
+			persistFailedPatch  bool
+		)
+		if in.EnableCodeFix && latestProposal.NeedsCodeFix {
+			state.Status = trace.StatusTestingFix
+			state.Patch = nil
+			latestPatch = nil
+
+			var fixRes agent.FixResult
+			fixErr := workflow.ExecuteActivity(sandboxActivityCtx, (*Activities).RunSandboxFixActivity, RunSandboxFixInput{
+				WorkflowID:       wfID,
+				Repo:             prep.Repo,
+				RepoPath:         prep.RepoPath,
+				Issue:            prep.Issue,
+				Proposal:         latestProposal,
+				PriorTotalTokens: totalTokens,
+			}).Get(sandboxActivityCtx, &fixRes)
+			if fixErr != nil {
+				logger.Warn("stage 3 sandbox fix failed; degrading to awaiting approval", "error", fixErr)
+				failed := sandbox.PatchProposal{
+					Status:        sandbox.PatchStatusFailed,
+					FailureReason: fixErr.Error(),
+				}
+				latestPatch = &failed
+				persistFailedPatch = true
+			} else {
+				totalPromptTokens += fixRes.PromptTokens
+				totalCompletionTokens += fixRes.CompletionTokens
+				totalTokens += fixRes.TotalTokens
+				patchCopy := clonePatch(fixRes.Patch)
+				if patchCopy.Status == "" {
+					patchCopy.Status = sandbox.PatchStatusFailed
+				}
+				latestPatch = &patchCopy
+			}
+			state.Patch = clonePatchPtr(latestPatch)
+		} else if latestPatch != nil {
+			// Clear stale patch when a revised triage report flips NeedsCodeFix to false.
+			latestPatch = nil
+			state.Patch = nil
+			clearPersistedPatch = true
+		}
+
 		state.Status = trace.StatusAwaitingApproval
 
 		// Stage 4: Transition to AWAITING_APPROVAL and block on signal or durable timer.
 		if err := workflow.ExecuteActivity(activityCtx, (*Activities).RecordHITLGateActivity, RecordHITLGateInput{
-			WorkflowID:        wfID,
-			RevisionRound:     revisionRound,
-			Proposal:          latestProposal,
-			NeedsManualTriage: needsManualTriage,
+			WorkflowID:         wfID,
+			RevisionRound:      revisionRound,
+			Proposal:           latestProposal,
+			NeedsManualTriage:  needsManualTriage,
+			Patch:              clonePatchPtr(latestPatch),
+			PersistFailedPatch: persistFailedPatch,
+			ClearPatch:         clearPersistedPatch,
+			TotalTokens:        totalTokens,
 		}).Get(activityCtx, nil); err != nil {
 			markFailed(err)
 			return nil, err
@@ -204,7 +269,7 @@ func IssueResolutionWorkflow(ctx workflow.Context, in WorkflowInput) (*WorkflowR
 				markFailed(err)
 				return nil, err
 			}
-			return buildResult(trace.StatusTimedOut, false, nil), nil
+			return buildResult(trace.StatusTimedOut, false, nil, false, ""), nil
 		}
 
 		switch decision.Action {
@@ -236,7 +301,7 @@ func IssueResolutionWorkflow(ctx workflow.Context, in WorkflowInput) (*WorkflowR
 					markFailed(err)
 					return nil, err
 				}
-				return buildResult(trace.StatusCancelled, false, nil), nil
+				return buildResult(trace.StatusCancelled, false, nil, false, ""), nil
 			}
 
 			if err := workflow.ExecuteActivity(activityCtx, (*Activities).RecordDecisionAndStatusActivity, RecordDecisionInput{
@@ -269,7 +334,7 @@ func IssueResolutionWorkflow(ctx workflow.Context, in WorkflowInput) (*WorkflowR
 				markFailed(err)
 				return nil, err
 			}
-			return buildResult(trace.StatusCancelled, false, nil), nil
+			return buildResult(trace.StatusCancelled, false, nil, false, ""), nil
 		}
 
 		// Reached only when decision.Action == ActionApprove.
@@ -292,15 +357,18 @@ func IssueResolutionWorkflow(ctx workflow.Context, in WorkflowInput) (*WorkflowR
 		WorkflowID:  wfID,
 		Repo:        prep.Repo,
 		IssueNumber: in.IssueNumber,
+		IssueTitle:  prep.Issue.Title,
 		CommentBody: commentBody,
 		Labels:      labels,
+		Patch:       clonePatchPtr(latestPatch),
+		SkipPR:      approvedDecision.SkipPR,
 	}).Get(writeActivityCtx, &writeOut); err != nil {
 		markFailed(err)
 		return nil, err
 	}
 
 	state.Status = trace.StatusCompleted
-	return buildResult(trace.StatusCompleted, writeOut.CommentPosted, writeOut.AppliedLabels), nil
+	return buildResult(trace.StatusCompleted, writeOut.CommentPosted, writeOut.AppliedLabels, writeOut.DraftPRCreated, writeOut.DraftPRURL), nil
 }
 
 // waitForApprovalDecision blocks on sigCh, a single cancellable durable timer,
@@ -372,11 +440,30 @@ func cloneProposal(p agent.TriageProposal) agent.TriageProposal {
 	return cp
 }
 
+func clonePatch(p sandbox.PatchProposal) sandbox.PatchProposal {
+	cp := p
+	if p.TouchedFiles != nil {
+		cp.TouchedFiles = append([]string(nil), p.TouchedFiles...)
+	}
+	return cp
+}
+
+func clonePatchPtr(p *sandbox.PatchProposal) *sandbox.PatchProposal {
+	if p == nil {
+		return nil
+	}
+	cp := clonePatch(*p)
+	return &cp
+}
+
 func cloneStateSnapshot(s WorkflowStateSnapshot) WorkflowStateSnapshot {
 	cp := s
 	if s.Proposal != nil {
 		p := cloneProposal(*s.Proposal)
 		cp.Proposal = &p
+	}
+	if s.Patch != nil {
+		cp.Patch = clonePatchPtr(s.Patch)
 	}
 	return cp
 }

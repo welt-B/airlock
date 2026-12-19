@@ -1,5 +1,5 @@
 // Package workflow orchestrates Airlock's durable, human-in-the-loop issue
-// triage lifecycle on Temporal.
+// triage and sandboxed code-fix lifecycle on Temporal.
 //
 // Stage pipeline:
 //  1. PrepareContextActivity: fetch issue/comments/closed issues/labels, resolve
@@ -7,13 +7,16 @@
 //     workflow_runs row (the sole caller of trace.Service.UpsertRun).
 //  2. RunInvestigationActivity: attach an in-memory Read-Tier MCP server and run
 //     the bounded agent.Investigator loop to produce a citation-grounded proposal.
-//  3. HITL Signal Gate (in workflow code): persist AWAITING_APPROVAL, then block
-//     at zero compute on a Temporal Signal or cancellable 72h timer.
-//  4. Revision loop (on reject_with_feedback): carry reviewer feedback and prior
-//     summary back into Stage 2 up to MaxRevisionRounds.
+//  3. RunSandboxFixActivity (optional, when EnableCodeFix && NeedsCodeFix): run
+//     the bounded agent.Fixer loop inside an isolated git workspace and persist
+//     the resulting PatchProposal (degrading gracefully to "failed" on error).
+//  4. HITL Signal Gate (in workflow code): persist AWAITING_APPROVAL, then block
+//     at zero compute on a Temporal Signal or cancellable 72h timer. On
+//     reject_with_feedback, loop back to Stage 2 (and Stage 3 when enabled).
 //  5. ExecuteApprovedWritesActivity: reached exclusively after an explicit
 //     approve signal; mints single-use payload-bound HMAC tokens and executes
-//     writes through the Write-Tier MCP airlock.
+//     approved comment, label, and Draft PR writes through the Write-Tier MCP
+//     airlock.
 package workflow
 
 import (
@@ -23,6 +26,7 @@ import (
 	"github.com/airlock-dev/airlock/internal/github"
 	"github.com/airlock-dev/airlock/internal/mcp"
 	"github.com/airlock-dev/airlock/internal/rag"
+	"github.com/airlock-dev/airlock/internal/sandbox"
 	"github.com/airlock-dev/airlock/internal/trace"
 )
 
@@ -56,11 +60,13 @@ const (
 
 // WorkflowInput configures a single IssueResolutionWorkflow execution.
 // Zero values for ApprovalTimeout and MaxRevisionRounds default to 72h and 3.
+// When EnableCodeFix is false (default), Stage 3 is skipped completely.
 type WorkflowInput struct {
 	Repo              string        `json:"repo"`
 	IssueNumber       int           `json:"issue_number"`
 	ApprovalTimeout   time.Duration `json:"approval_timeout,omitempty"`
 	MaxRevisionRounds int           `json:"max_revision_rounds,omitempty"`
+	EnableCodeFix     bool          `json:"enable_code_fix,omitempty"`
 }
 
 // ApprovalDecision is the payload sent over SignalApprovalDecision.
@@ -73,46 +79,54 @@ type ApprovalDecision struct {
 	// Omit omitempty so an explicit empty slice ([]) survives JSON serialization
 	// over Temporal signals and clears suggested labels, distinct from nil.
 	OverrideLabels []string `json:"override_labels"`
+	SkipPR         bool     `json:"skip_pr,omitempty"`
 }
 
 // WorkflowStateSnapshot is returned by the QueryWorkflowState query handler.
 type WorkflowStateSnapshot struct {
-	WorkflowID        string                `json:"workflow_id"`
-	Repo              string                `json:"repo"`
-	IssueNumber       int                   `json:"issue_number"`
-	Status            trace.RunStatus       `json:"status"`
-	RevisionRound     int                   `json:"revision_round"`
-	Proposal          *agent.TriageProposal `json:"proposal,omitempty"`
-	NeedsManualTriage bool                  `json:"needs_manual_triage,omitempty"`
-	LastFeedback      string                `json:"last_feedback,omitempty"`
+	WorkflowID        string                 `json:"workflow_id"`
+	Repo              string                 `json:"repo"`
+	IssueNumber       int                    `json:"issue_number"`
+	Status            trace.RunStatus        `json:"status"`
+	RevisionRound     int                    `json:"revision_round"`
+	Proposal          *agent.TriageProposal  `json:"proposal,omitempty"`
+	Patch             *sandbox.PatchProposal `json:"patch,omitempty"`
+	NeedsManualTriage bool                   `json:"needs_manual_triage,omitempty"`
+	LastFeedback      string                 `json:"last_feedback,omitempty"`
 }
 
 // WorkflowResult summarizes the terminal outcome and cumulative agent telemetry
 // of an IssueResolutionWorkflow run.
 type WorkflowResult struct {
-	WorkflowID           string               `json:"workflow_id"`
-	FinalStatus          string               `json:"final_status"`
-	Proposal             agent.TriageProposal `json:"proposal"`
-	NeedsManualTriage    bool                 `json:"needs_manual_triage,omitempty"`
-	CommentPosted        bool                 `json:"comment_posted"`
-	AppliedLabels        []string             `json:"applied_labels,omitempty"`
-	RevisionRounds       int                  `json:"revision_rounds"`
-	StepsUsed            int                  `json:"steps_used"`
-	PromptTokens         int                  `json:"prompt_tokens"`
-	CompletionTokens     int                  `json:"completion_tokens"`
-	TotalTokens          int                  `json:"total_tokens"`
-	SchemaRepairs        int                  `json:"schema_repairs"`
-	SchemaFirstPassValid bool                 `json:"schema_first_pass_valid"`
+	WorkflowID           string                 `json:"workflow_id"`
+	FinalStatus          string                 `json:"final_status"`
+	Proposal             agent.TriageProposal   `json:"proposal"`
+	Patch                *sandbox.PatchProposal `json:"patch,omitempty"`
+	NeedsManualTriage    bool                   `json:"needs_manual_triage,omitempty"`
+	CommentPosted        bool                   `json:"comment_posted"`
+	AppliedLabels        []string               `json:"applied_labels,omitempty"`
+	DraftPRCreated       bool                   `json:"draft_pr_created,omitempty"`
+	DraftPRURL           string                 `json:"draft_pr_url,omitempty"`
+	RevisionRounds       int                    `json:"revision_rounds"`
+	StepsUsed            int                    `json:"steps_used"`
+	PromptTokens         int                    `json:"prompt_tokens"`
+	CompletionTokens     int                    `json:"completion_tokens"`
+	TotalTokens          int                    `json:"total_tokens"`
+	SchemaRepairs        int                    `json:"schema_repairs"`
+	SchemaFirstPassValid bool                   `json:"schema_first_pass_valid"`
 }
 
 // ActivityDeps supplies the live I/O dependencies bound to Temporal Activities.
 type ActivityDeps struct {
-	Provider      github.Provider
-	RAG           *rag.Engine
-	Investigator  *agent.Investigator
-	TokenManager  *mcp.TokenManager
-	Trace         *trace.Service
-	WriteTokenTTL time.Duration
+	Provider           github.Provider
+	RAG                *rag.Engine
+	Investigator       *agent.Investigator
+	Fixer              *agent.Fixer
+	TokenManager       *mcp.TokenManager
+	Trace              *trace.Service
+	WriteTokenTTL      time.Duration
+	MaxFixAttempts     int
+	MaxToolOutputBytes int
 }
 
 // PrepareContextInput is the payload for Stage 1 (PrepareContextActivity).
@@ -147,13 +161,29 @@ type RunInvestigationInput struct {
 	PriorTotalTokens int              `json:"prior_total_tokens,omitempty"`
 }
 
+// RunSandboxFixInput is the payload for Stage 3 (RunSandboxFixActivity).
+// PriorTotalTokens keeps cumulative token accounting idempotent across retries.
+type RunSandboxFixInput struct {
+	WorkflowID       string               `json:"workflow_id"`
+	Repo             string               `json:"repo"`
+	RepoPath         string               `json:"repo_path"`
+	Issue            github.Issue         `json:"issue"`
+	Proposal         agent.TriageProposal `json:"proposal"`
+	MaxAttempts      int                  `json:"max_attempts,omitempty"`
+	PriorTotalTokens int                  `json:"prior_total_tokens,omitempty"`
+}
+
 // RecordHITLGateInput transitions the persisted run to AWAITING_APPROVAL and
 // emits a hitl_gate audit event.
 type RecordHITLGateInput struct {
-	WorkflowID        string               `json:"workflow_id"`
-	RevisionRound     int                  `json:"revision_round"`
-	Proposal          agent.TriageProposal `json:"proposal"`
-	NeedsManualTriage bool                 `json:"needs_manual_triage,omitempty"`
+	WorkflowID         string                 `json:"workflow_id"`
+	RevisionRound      int                    `json:"revision_round"`
+	Proposal           agent.TriageProposal   `json:"proposal"`
+	NeedsManualTriage  bool                   `json:"needs_manual_triage,omitempty"`
+	Patch              *sandbox.PatchProposal `json:"patch,omitempty"`
+	PersistFailedPatch bool                   `json:"persist_failed_patch,omitempty"`
+	ClearPatch         bool                   `json:"clear_patch,omitempty"`
+	TotalTokens        int                    `json:"total_tokens,omitempty"`
 }
 
 // RecordDecisionInput persists a human decision (or timeout/exhaustion event)
@@ -173,19 +203,25 @@ type UpdateStatusInput struct {
 	ErrorText  string          `json:"error_text,omitempty"`
 }
 
-// ExecuteApprovedWritesInput carries the final human-approved comment and labels
-// into Stage 5 (ExecuteApprovedWritesActivity).
+// ExecuteApprovedWritesInput carries the final human-approved comment, labels,
+// and optional verified patch into Stage 5 (ExecuteApprovedWritesActivity).
 type ExecuteApprovedWritesInput struct {
-	WorkflowID  string   `json:"workflow_id"`
-	Repo        string   `json:"repo"`
-	IssueNumber int      `json:"issue_number"`
-	CommentBody string   `json:"comment_body,omitempty"`
-	Labels      []string `json:"labels,omitempty"`
+	WorkflowID  string                 `json:"workflow_id"`
+	Repo        string                 `json:"repo"`
+	IssueNumber int                    `json:"issue_number"`
+	IssueTitle  string                 `json:"issue_title,omitempty"`
+	CommentBody string                 `json:"comment_body,omitempty"`
+	Labels      []string               `json:"labels,omitempty"`
+	Patch       *sandbox.PatchProposal `json:"patch,omitempty"`
+	SkipPR      bool                   `json:"skip_pr,omitempty"`
 }
 
 // ExecuteApprovedWritesOutput reports what the Write-Tier MCP airlock committed.
 type ExecuteApprovedWritesOutput struct {
-	CommentPosted bool     `json:"comment_posted"`
-	CommentID     int64    `json:"comment_id,omitempty"`
-	AppliedLabels []string `json:"applied_labels,omitempty"`
+	CommentPosted  bool     `json:"comment_posted"`
+	CommentID      int64    `json:"comment_id,omitempty"`
+	AppliedLabels  []string `json:"applied_labels,omitempty"`
+	DraftPRCreated bool     `json:"draft_pr_created,omitempty"`
+	DraftPRNumber  int      `json:"draft_pr_number,omitempty"`
+	DraftPRURL     string   `json:"draft_pr_url,omitempty"`
 }

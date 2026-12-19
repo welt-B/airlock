@@ -20,6 +20,8 @@ import (
 
 	"github.com/airlock-dev/airlock/internal/agent"
 	"github.com/airlock-dev/airlock/internal/github"
+	"github.com/airlock-dev/airlock/internal/mcp"
+	"github.com/airlock-dev/airlock/internal/sandbox"
 	"github.com/airlock-dev/airlock/internal/store"
 	"github.com/airlock-dev/airlock/internal/trace"
 	"github.com/airlock-dev/airlock/internal/workflow"
@@ -727,9 +729,129 @@ func TestAPI_UIIncludesClickableCitationsAndSafePolling(t *testing.T) {
 		`preserveGateMsg`,
 		`detailLoadError`,
 		`TERMINAL_STATUSES`,
+		`triggerCodeFix`,
+		`draftCreatePR`,
+		`skip_pr`,
+		`TESTING_FIX`,
+		`renderUnifiedDiff`,
+		`escapeHtml(line)`,
+		`diff-add`,
+		`diff-del`,
+		`diff-hunk`,
+		`safePRURL`,
+		`Create Draft PR`,
+		`Enable Sandboxed Code Fix`,
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("GET / HTML missing %q", want)
 		}
+	}
+}
+
+func TestAPI_CodeFixTriggerPatchDraftPRAndSkipPR(t *testing.T) {
+	traceSvc := newTestTrace(t)
+	fw := newFakeWorkflows()
+	srv := NewServer(ServerDeps{
+		Mode:          "demo",
+		Trace:         traceSvc,
+		Workflows:     fw,
+		EnableCodeFix: true,
+	})
+
+	// /api/demo/issues advertises server default enable_code_fix.
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/demo/issues", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/demo/issues status = %d, want 200", rec.Code)
+	}
+	var demoResp map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &demoResp); err != nil {
+		t.Fatalf("decode /api/demo/issues: %v", err)
+	}
+	if demoResp["enable_code_fix"] != true {
+		t.Fatalf("expected enable_code_fix=true in /api/demo/issues, got %+v", demoResp)
+	}
+
+	// Explicit false overrides server default true; omitted inherits true.
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/runs", strings.NewReader(`{"repo":"demo/ordergate","issue_number":1,"enable_code_fix":false}`)))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("POST /api/runs false status = %d, want 202", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/runs", strings.NewReader(`{"repo":"demo/ordergate","issue_number":2}`)))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("POST /api/runs default status = %d, want 202", rec.Code)
+	}
+	if fw.starts[0].input.EnableCodeFix != false || fw.starts[1].input.EnableCodeFix != true {
+		t.Fatalf("unexpected EnableCodeFix forwarding: start0=%v start1=%v", fw.starts[0].input.EnableCodeFix, fw.starts[1].input.EnableCodeFix)
+	}
+
+	// GET /api/runs/{id} decodes PatchJSON and latest create_draft_pr write event.
+	wfID := DeterministicWorkflowID("demo/ordergate", 1)
+	ctx := context.Background()
+	patchJSON, _ := json.Marshal(sandbox.PatchProposal{
+		Status:        sandbox.PatchStatusVerified,
+		Explanation:   "Skip expiry when ttl <= 0",
+		UnifiedDiff:   "--- a/pkg/cache/ttl.go\n+++ b/pkg/cache/ttl.go\n@@ -1 +1 @@\n-if ttl < 0 {\n+if ttl <= 0 {",
+		TestOutput:    "ok demo/ordergate/pkg/cache",
+		RunnerBackend: sandbox.RunnerBackendLocal,
+		TouchedFiles:  []string{"pkg/cache/ttl.go", "pkg/cache/ttl_test.go"},
+		Attempts:      1,
+	})
+	prOutJSON, _ := json.Marshal(mcp.CreateDraftPROutput{
+		Number:     7,
+		Title:      "Fix #1: cache ttl",
+		HeadBranch: "airlock/issue-1",
+		BaseBranch: "main",
+		HTMLURL:    "demo://demo/ordergate/pull/7",
+		Draft:      true,
+	})
+	if err := traceSvc.UpsertRun(ctx, trace.RunRecord{
+		WorkflowID:  wfID,
+		Repo:        "demo/ordergate",
+		IssueNumber: 1,
+		IssueTitle:  "cache ttl",
+		Status:      trace.StatusCompleted,
+		PatchJSON:   string(patchJSON),
+	}); err != nil {
+		t.Fatalf("UpsertRun: %v", err)
+	}
+	if err := traceSvc.RecordEvent(ctx, trace.Event{
+		WorkflowID: wfID,
+		StepIndex:  5,
+		Stage:      "write_action",
+		EventType:  "write_action",
+		ToolName:   mcp.ActionCreateDraftPR,
+		OutputJSON: string(prOutJSON),
+	}); err != nil {
+		t.Fatalf("RecordEvent create_draft_pr: %v", err)
+	}
+
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/runs/"+wfID, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/runs/{id} status = %d, want 200", rec.Code)
+	}
+	var detail RunDetailResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+		t.Fatalf("decode detail: %v", err)
+	}
+	if detail.Patch == nil || detail.Patch.Status != sandbox.PatchStatusVerified || detail.Patch.RunnerBackend != sandbox.RunnerBackendLocal {
+		t.Fatalf("unexpected detail.Patch: %+v", detail.Patch)
+	}
+	if detail.DraftPR == nil || detail.DraftPR.Number != 7 || detail.DraftPR.HTMLURL != "demo://demo/ordergate/pull/7" {
+		t.Fatalf("unexpected detail.DraftPR: %+v", detail.DraftPR)
+	}
+
+	// Decision forwards skip_pr: true.
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/runs/"+wfID+"/decision",
+		strings.NewReader(`{"action":"approve","reviewer":"alice","skip_pr":true}`)))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("POST decision skip_pr status = %d, want 202", rec.Code)
+	}
+	if len(fw.signals) != 1 || !fw.signals[0].decision.SkipPR {
+		t.Fatalf("expected SkipPR=true delivered in signal, got %+v", fw.signals)
 	}
 }

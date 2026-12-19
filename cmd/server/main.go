@@ -27,6 +27,7 @@ import (
 	"github.com/airlock-dev/airlock/internal/llm"
 	"github.com/airlock-dev/airlock/internal/mcp"
 	"github.com/airlock-dev/airlock/internal/rag"
+	"github.com/airlock-dev/airlock/internal/sandbox"
 	"github.com/airlock-dev/airlock/internal/store"
 	"github.com/airlock-dev/airlock/internal/trace"
 	"github.com/airlock-dev/airlock/internal/workflow"
@@ -128,6 +129,14 @@ func run() error {
 		MaxAutoRepairs:     cfg.MaxAutoRepairs,
 	})
 
+	sandboxRunner, err := sandbox.NewRunner(cfg.SandboxMode, cfg.SandboxImage, cfg.SandboxTimeout)
+	if err != nil {
+		return fmt.Errorf("init sandbox runner: %w", err)
+	}
+	log.Printf("sandbox: mode=%s backend=%s image=%s timeout=%s max_fix_attempts=%d default_enabled=%v",
+		cfg.SandboxMode, sandboxRunner.Backend(), cfg.SandboxImage, cfg.SandboxTimeout, cfg.MaxFixAttempts, cfg.EnableCodeFix)
+	fixer := agent.NewFixer(chatClient, sandboxRunner, traceSvc)
+
 	temporalClient, err := client.Dial(client.Options{
 		HostPort:  cfg.TemporalAddr,
 		Namespace: cfg.TemporalNamespace,
@@ -138,11 +147,14 @@ func run() error {
 	defer temporalClient.Close()
 
 	activities := workflow.NewActivities(workflow.ActivityDeps{
-		Provider:     provider,
-		RAG:          ragEngine,
-		Investigator: investigator,
-		TokenManager: tokenMgr,
-		Trace:        traceSvc,
+		Provider:           provider,
+		RAG:                ragEngine,
+		Investigator:       investigator,
+		Fixer:              fixer,
+		TokenManager:       tokenMgr,
+		Trace:              traceSvc,
+		MaxFixAttempts:     cfg.MaxFixAttempts,
+		MaxToolOutputBytes: cfg.MaxToolOutputBytes,
 	})
 
 	w := worker.New(temporalClient, cfg.TemporalTaskQueue, worker.Options{})
@@ -161,6 +173,7 @@ func run() error {
 		WebhookSecret:     cfg.GitHubWebhookSecret,
 		ApprovalTimeout:   cfg.ApprovalTimeout,
 		MaxRevisionRounds: cfg.MaxRevisionRounds,
+		EnableCodeFix:     cfg.EnableCodeFix,
 		MCPReadHandler:    readHandler,
 		MCPWriteHandler:   writeHandler,
 		DemoIssues:        demoIssues,

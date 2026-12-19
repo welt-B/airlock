@@ -134,6 +134,21 @@
       font-size: 12px;
       margin-bottom: 6px;
     }
+    .trigger-check {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-bottom: 8px;
+      cursor: pointer;
+      user-select: none;
+    }
+    .trigger-check input[type="checkbox"] {
+      width: auto;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
     .trigger-actions {
       display: flex;
       align-items: center;
@@ -316,6 +331,7 @@
       white-space: nowrap;
     }
     .status-INVESTIGATING { background: var(--blue-bg); color: var(--blue); border-color: rgba(96,165,250,0.35); }
+    .status-TESTING_FIX { background: var(--violet-bg); color: #c4b5fd; border-color: rgba(167,139,250,0.45); }
     .status-AWAITING_APPROVAL { background: var(--amber-bg); color: #fcd34d; border-color: rgba(245,158,11,0.45); }
     .status-COMPLETED { background: var(--green-bg); color: #86efac; border-color: rgba(34,197,94,0.4); }
     .status-CANCELLED { background: var(--slate-bg); color: #cbd5e1; border-color: rgba(148,163,184,0.3); }
@@ -671,6 +687,99 @@
     .ev-write_action { background: var(--green-bg); color: #86efac; }
     .ev-hitl_gate, .ev-hitl_decision { background: var(--amber-bg); color: #fcd34d; }
     .ev-schema_repair, .ev-context_compaction { background: var(--red-bg); color: #fca5a5; }
+    .ev-patch_attempt { background: var(--violet-bg); color: #c4b5fd; }
+    .ev-sandbox_test { background: var(--accent-soft); color: var(--accent); }
+
+    /* Unified diff & sandbox output */
+    .patch-status-verified { background: var(--green-bg); color: #86efac; border-color: rgba(34,197,94,0.45); }
+    .patch-status-failed { background: var(--red-bg); color: #fca5a5; border-color: rgba(239,68,68,0.45); }
+    .patch-status-skipped { background: var(--slate-bg); color: #cbd5e1; border-color: rgba(148,163,184,0.35); }
+    .patch-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+    .diff-view {
+      margin: 0;
+      max-height: 420px;
+      overflow: auto;
+      background: var(--bg-input);
+      border: 1px solid var(--border-soft);
+      border-radius: 7px;
+      font-family: var(--mono);
+      font-size: 12px;
+      line-height: 1.5;
+      padding: 6px 0;
+    }
+    .diff-line {
+      display: block;
+      padding: 0 12px;
+      white-space: pre;
+      min-width: max-content;
+    }
+    .diff-add {
+      background: rgba(34, 197, 94, 0.14);
+      color: #bbf7d0;
+    }
+    .diff-del {
+      background: rgba(239, 68, 68, 0.15);
+      color: #fecaca;
+    }
+    .diff-hunk {
+      background: rgba(56, 189, 248, 0.12);
+      color: #7dd3fc;
+    }
+    .diff-meta {
+      color: var(--text-muted);
+      font-weight: 600;
+    }
+    .diff-ctx {
+      color: #cbd5e1;
+    }
+    .test-output-details {
+      margin-top: 10px;
+      background: var(--bg-card);
+      border: 1px solid var(--border-soft);
+      border-radius: 7px;
+      padding: 8px 10px;
+    }
+    .test-output-details summary {
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+    .test-output-details .trace-pre {
+      margin-top: 8px;
+    }
+    .pr-link {
+      color: var(--accent);
+      text-decoration: none;
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+    .pr-link:hover, .pr-link:focus-visible {
+      text-decoration: underline;
+    }
+    .pr-check-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 12px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      background: var(--green-bg);
+      border: 1px solid rgba(34, 197, 94, 0.35);
+      font-size: 12.5px;
+      color: #bbf7d0;
+      cursor: pointer;
+    }
+    .pr-check-row input[type="checkbox"] {
+      width: auto;
+      accent-color: var(--green);
+      cursor: pointer;
+    }
     .trace-target {
       font-family: var(--mono);
       font-size: 12px;
@@ -738,6 +847,10 @@
           <input id="triggerRepo" type="text" value="demo/ordergate" placeholder="owner/repo" aria-label="Repository" />
           <input id="triggerNumber" type="number" min="1" value="1" aria-label="Issue number" />
         </div>
+        <label class="trigger-check" for="triggerCodeFix">
+          <input id="triggerCodeFix" type="checkbox" />
+          <span>Enable Sandboxed Code Fix</span>
+        </label>
         <div class="trigger-actions">
           <button id="triggerBtn" class="btn btn-primary btn-sm" type="button">Trigger Run</button>
           <span id="triggerMsg" class="inline-msg"></span>
@@ -748,6 +861,7 @@
         <button class="filter-tab active" data-status="" type="button">All</button>
         <button class="filter-tab" data-status="AWAITING_APPROVAL" type="button">Awaiting</button>
         <button class="filter-tab" data-status="INVESTIGATING" type="button">Running</button>
+        <button class="filter-tab" data-status="TESTING_FIX" type="button">Testing Fix</button>
         <button class="filter-tab" data-status="COMPLETED" type="button">Completed</button>
         <button class="filter-tab" data-status="CANCELLED" type="button">Cancelled</button>
         <button class="filter-tab" data-status="FAILED" type="button">Failed</button>
@@ -768,8 +882,9 @@
         <div class="stages">
           <span class="stage-pill">1. Prepare &amp; RAG</span>
           <span class="stage-pill">2. Read-Tier Agent</span>
-          <span class="stage-pill">3. HITL Signal Gate</span>
-          <span class="stage-pill">4. Write-Tier Airlock</span>
+          <span class="stage-pill">3. Sandbox Fix &amp; Test</span>
+          <span class="stage-pill">4. HITL Signal Gate</span>
+          <span class="stage-pill">5. Write-Tier Airlock</span>
         </div>
       </div>
     </main>
@@ -795,6 +910,7 @@
         draftLabels: "",
         draftReviewer: "maintainer",
         draftFeedback: "",
+        draftCreatePR: true,
         busyAction: false,
         gateMsg: "",
         gateMsgKind: "",
@@ -810,6 +926,7 @@
         demoIssueSelect: document.getElementById("demoIssueSelect"),
         triggerRepo: document.getElementById("triggerRepo"),
         triggerNumber: document.getElementById("triggerNumber"),
+        triggerCodeFix: document.getElementById("triggerCodeFix"),
         triggerBtn: document.getElementById("triggerBtn"),
         triggerMsg: document.getElementById("triggerMsg"),
         filterTabs: document.getElementById("filterTabs"),
@@ -861,6 +978,37 @@
         const parts = String(repo || "").split("/");
         if (parts.length !== 2) return false;
         return parts.every((seg) => /^[A-Za-z0-9._-]+$/.test(seg) && seg !== "." && seg !== ".." && !seg.includes(".."));
+      }
+
+      function safePRURL(raw) {
+        const value = String(raw || "").trim();
+        if (!value) return "";
+        try {
+          const parsed = new URL(value);
+          if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+            return parsed.href;
+          }
+        } catch {
+          return "";
+        }
+        return "";
+      }
+
+      function renderUnifiedDiff(rawDiff) {
+        const lines = String(rawDiff || "").replace(/\r\n/g, "\n").split("\n");
+        return lines.map((line) => {
+          let cls = "diff-ctx";
+          if (line.startsWith("@@")) {
+            cls = "diff-hunk";
+          } else if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff --git ") || line.startsWith("index ")) {
+            cls = "diff-meta";
+          } else if (line.startsWith("+")) {
+            cls = "diff-add";
+          } else if (line.startsWith("-")) {
+            cls = "diff-del";
+          }
+          return `<span class="diff-line ${cls}">${escapeHtml(line)}</span>`;
+        }).join("");
       }
 
       function safeGitHubCitationURL(repo, citation) {
@@ -964,6 +1112,9 @@
           if (data && data.repo) {
             el.triggerRepo.value = data.repo;
           }
+          if (el.triggerCodeFix && data && typeof data.enable_code_fix === "boolean") {
+            el.triggerCodeFix.checked = data.enable_code_fix;
+          }
           if (issues.length === 0) {
             el.demoIssueSelect.style.display = "none";
             return;
@@ -1050,6 +1201,7 @@
             state.draftComment = (proposal && proposal.draft_comment) ? proposal.draft_comment : "";
             state.draftLabels = (proposal && Array.isArray(proposal.suggested_labels)) ? proposal.suggested_labels.join(", ") : "";
             state.draftFeedback = "";
+            state.draftCreatePR = true;
             if (!preserveGateMsg) {
               state.gateMsg = "";
               state.gateMsgKind = "";
@@ -1083,7 +1235,7 @@
 
       function renderDetail() {
         if (!state.detail || !state.detail.run) return;
-        const { run, proposal, decision, issue, comments } = state.detail;
+        const { run, proposal, patch, decision, draft_pr: draftPR, issue, comments } = state.detail;
         const status = String(run.status || "");
         const title = (issue && issue.title) || run.issue_title || run.workflow_id;
         const manualReason = proposal && proposal.manual_triage_reason ? proposal.manual_triage_reason : "";
@@ -1202,8 +1354,77 @@
           `;
         }
 
+        let draftPRBanner = "";
+        if (draftPR && draftPR.html_url) {
+          const safeHref = safePRURL(draftPR.html_url);
+          const urlMarkup = safeHref
+            ? `<a class="pr-link" href="${escapeHtml(safeHref)}" target="_blank" rel="noopener noreferrer">${escapeHtml(draftPR.html_url)}</a>`
+            : `<code>${escapeHtml(draftPR.html_url)}</code>`;
+          draftPRBanner = `
+            <div class="banner-ok" role="status">
+              <strong>Draft PR #${escapeHtml(draftPR.number || "")} Created:</strong>
+              <span>${escapeHtml(draftPR.title || "")}</span>
+              ${draftPR.head_branch ? `<span style="margin-left:8px;font-family:var(--mono);font-size:12px;">(${escapeHtml(draftPR.head_branch)} → ${escapeHtml(draftPR.base_branch || "main")})</span>` : ""}
+              <div style="margin-top:4px;">${urlMarkup}</div>
+            </div>
+          `;
+        }
+
+        let patchCard = "";
+        if (patch && patch.status) {
+          const patchStatus = String(patch.status || "failed");
+          const touched = Array.isArray(patch.touched_files) ? patch.touched_files : [];
+          const attempts = Number(patch.attempts || 0);
+          patchCard = `
+            <section class="card">
+              <div class="card-head">
+                <div class="card-title">Sandboxed Code Fix</div>
+                <div class="patch-meta">
+                  <span class="badge patch-status-${escapeHtml(patchStatus)}">${escapeHtml(patchStatus)}</span>
+                  ${patch.runner_backend ? `<span class="label-chip">${escapeHtml(patch.runner_backend)}</span>` : ""}
+                  ${attempts > 0 ? `<span class="label-chip">${escapeHtml(attempts)} attempt${attempts === 1 ? "" : "s"}</span>` : ""}
+                </div>
+              </div>
+              <div class="proposal-grid">
+                ${patch.explanation ? `
+                  <div>
+                    <div class="kv-label">Patch Explanation</div>
+                    <div>${escapeHtml(patch.explanation)}</div>
+                  </div>
+                ` : ""}
+                ${patch.failure_reason ? `
+                  <div class="banner-error" style="margin-bottom:0;">
+                    <strong>Sandbox Failure:</strong> ${escapeHtml(patch.failure_reason)}
+                  </div>
+                ` : ""}
+                ${touched.length ? `
+                  <div>
+                    <div class="kv-label">Touched Files (${touched.length})</div>
+                    <div class="label-row" style="margin-top:0;">
+                      ${touched.map((f) => `<span class="label-chip">${escapeHtml(f)}</span>`).join("")}
+                    </div>
+                  </div>
+                ` : ""}
+                ${patch.unified_diff ? `
+                  <div>
+                    <div class="kv-label">Unified Diff</div>
+                    <pre class="diff-view" aria-label="Unified diff">${renderUnifiedDiff(patch.unified_diff)}</pre>
+                  </div>
+                ` : ""}
+                ${patch.test_output ? `
+                  <details class="test-output-details">
+                    <summary>Sandbox <code>go test</code> output</summary>
+                    <pre class="trace-pre">${escapeHtml(patch.test_output)}</pre>
+                  </details>
+                ` : ""}
+              </div>
+            </section>
+          `;
+        }
+
         let gateCard = "";
         if (status === "AWAITING_APPROVAL") {
+          const canCreatePR = Boolean(patch && patch.status === "verified");
           gateCard = `
             <section class="card gate-card">
               <div class="card-head">
@@ -1224,6 +1445,12 @@
                   <input id="draftReviewer" type="text" placeholder="maintainer" />
                 </div>
               </div>
+              ${canCreatePR ? `
+                <label class="pr-check-row" for="draftCreatePR">
+                  <input id="draftCreatePR" type="checkbox" ${state.draftCreatePR ? "checked" : ""} />
+                  <span><strong>Create Draft PR</strong> from the sandbox-verified unified diff (uncheck to post comment/labels only)</span>
+                </label>
+              ` : ""}
               <div class="form-field">
                 <label class="kv-label" for="draftFeedback">Rejection Feedback (required for Reject with Feedback)</label>
                 <textarea id="draftFeedback" class="feedback-box" placeholder="Explain what the agent should re-investigate..."></textarea>
@@ -1245,6 +1472,7 @@
               </div>
               <div style="font-size:13px;color:var(--text-muted);">
                 ${decision.reviewer ? `<strong>Reviewer:</strong> ${escapeHtml(decision.reviewer)} · ` : ""}
+                ${decision.skip_pr ? `<strong>Draft PR:</strong> skipped · ` : ""}
                 ${decision.feedback ? `<span><strong>Feedback:</strong> ${escapeHtml(decision.feedback)}</span>` : ""}
                 ${decision.override_comment ? `<div style="margin-top:8px;"><div class="kv-label">Approved Comment</div><pre class="issue-body">${escapeHtml(decision.override_comment)}</pre></div>` : ""}
               </div>
@@ -1308,7 +1536,9 @@
           ${errBanner}
           ${refreshErrBanner}
           ${postSignalBanner}
+          ${draftPRBanner}
           ${gateCard}
+          ${patchCard}
           ${proposalCard}
           ${issueCard}
           <section class="card">
@@ -1335,6 +1565,7 @@
         const draftLabels = document.getElementById("draftLabels");
         const draftReviewer = document.getElementById("draftReviewer");
         const draftFeedback = document.getElementById("draftFeedback");
+        const draftCreatePR = document.getElementById("draftCreatePR");
 
         if (draftComment) {
           draftComment.value = state.draftComment;
@@ -1360,6 +1591,12 @@
           draftFeedback.value = state.draftFeedback;
           draftFeedback.addEventListener("input", () => {
             state.draftFeedback = draftFeedback.value;
+          });
+        }
+        if (draftCreatePR) {
+          draftCreatePR.checked = state.draftCreatePR;
+          draftCreatePR.addEventListener("change", () => {
+            state.draftCreatePR = draftCreatePR.checked;
           });
         }
 
@@ -1427,6 +1664,10 @@
         if (action === "approve") {
           payload.override_comment = state.draftComment;
           payload.override_labels = parseLabelsCSV(state.draftLabels);
+          const patch = state.detail && state.detail.patch;
+          if (patch && patch.status === "verified") {
+            payload.skip_pr = !state.draftCreatePR;
+          }
         } else if (action === "reject_with_feedback") {
           const fb = state.draftFeedback.trim();
           if (!fb) {
@@ -1487,7 +1728,11 @@
           const { data } = await apiFetch("/api/runs", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ repo, issue_number: issueNumber }),
+            body: JSON.stringify({
+              repo,
+              issue_number: issueNumber,
+              enable_code_fix: Boolean(el.triggerCodeFix && el.triggerCodeFix.checked),
+            }),
           });
           const wfID = data && data.workflow_id ? data.workflow_id : "";
           if (data && data.already_running) {

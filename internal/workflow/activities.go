@@ -11,6 +11,7 @@ import (
 
 	"github.com/airlock-dev/airlock/internal/agent"
 	"github.com/airlock-dev/airlock/internal/mcp"
+	"github.com/airlock-dev/airlock/internal/sandbox"
 	"github.com/airlock-dev/airlock/internal/trace"
 )
 
@@ -172,16 +173,129 @@ func (a *Activities) RunInvestigationActivity(ctx context.Context, in RunInvesti
 	return res, nil
 }
 
+// RunSandboxFixActivity implements Stage 3: transitions the run to TESTING_FIX,
+// runs the bounded agent.Fixer loop inside an isolated git workspace, and
+// persists the resulting PatchProposal via SavePatch. Non-cancellation failures
+// degrade gracefully into PatchStatusFailed so Stage 4 HITL review always runs.
+func (a *Activities) RunSandboxFixActivity(ctx context.Context, in RunSandboxFixInput) (*agent.FixResult, error) {
+	if a != nil && a.deps.Trace != nil {
+		if err := a.deps.Trace.UpdateRunStatus(ctx, in.WorkflowID, trace.StatusTestingFix, ""); err != nil {
+			return nil, fmt.Errorf("sandbox fix: update status TESTING_FIX: %w", err)
+		}
+	}
+
+	savePatch := func(res *agent.FixResult) error {
+		if a == nil || a.deps.Trace == nil || res == nil {
+			return nil
+		}
+		if err := a.deps.Trace.SavePatch(
+			ctx,
+			in.WorkflowID,
+			mustJSON(res.Patch),
+			in.PriorTotalTokens+res.TotalTokens,
+		); err != nil {
+			return fmt.Errorf("sandbox fix: save patch: %w", err)
+		}
+		return nil
+	}
+
+	if a == nil || a.deps.Fixer == nil {
+		res := &agent.FixResult{
+			Patch: sandbox.PatchProposal{
+				Status:        sandbox.PatchStatusFailed,
+				FailureReason: "sandbox fixer is not configured",
+			},
+		}
+		if err := savePatch(res); err != nil {
+			return nil, err
+		}
+		return res, nil
+	}
+
+	maxAttempts := in.MaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = a.deps.MaxFixAttempts
+	}
+
+	res, err := a.deps.Fixer.Run(ctx, agent.FixInput{
+		WorkflowID:         in.WorkflowID,
+		Repo:               in.Repo,
+		RepoPath:           in.RepoPath,
+		Issue:              in.Issue,
+		Proposal:           in.Proposal,
+		MaxAttempts:        maxAttempts,
+		MaxToolOutputBytes: a.deps.MaxToolOutputBytes,
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		res = &agent.FixResult{
+			Patch: sandbox.PatchProposal{
+				Status:        sandbox.PatchStatusFailed,
+				FailureReason: err.Error(),
+			},
+		}
+		if a.deps.Trace != nil {
+			stepIdx := nextTraceStepIndex(ctx, a.deps.Trace, in.WorkflowID)
+			_ = a.deps.Trace.RecordEvent(ctx, trace.Event{
+				WorkflowID: in.WorkflowID,
+				StepIndex:  stepIdx,
+				Stage:      "stage3_sandbox",
+				EventType:  "sandbox_test",
+				ErrorText:  err.Error(),
+			})
+		}
+	}
+
+	if res == nil {
+		res = &agent.FixResult{
+			Patch: sandbox.PatchProposal{
+				Status:        sandbox.PatchStatusFailed,
+				FailureReason: "sandbox fixer returned empty result",
+			},
+		}
+	}
+	if res.Patch.Status == "" {
+		res.Patch.Status = sandbox.PatchStatusFailed
+	}
+
+	if err := savePatch(res); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
 // RecordHITLGateActivity marks the run as AWAITING_APPROVAL and logs a
 // hitl_gate event immediately before the workflow blocks on the signal gate.
 func (a *Activities) RecordHITLGateActivity(ctx context.Context, in RecordHITLGateInput) error {
 	if a == nil || a.deps.Trace == nil {
 		return nil
 	}
+	if in.ClearPatch {
+		if err := a.deps.Trace.SavePatch(ctx, in.WorkflowID, "", in.TotalTokens); err != nil {
+			return fmt.Errorf("hitl gate: clear stale patch: %w", err)
+		}
+	} else if in.PersistFailedPatch && in.Patch != nil {
+		if err := a.deps.Trace.SavePatch(ctx, in.WorkflowID, mustJSON(*in.Patch), in.TotalTokens); err != nil {
+			return fmt.Errorf("hitl gate: persist degraded patch: %w", err)
+		}
+	}
 	if err := a.deps.Trace.UpdateRunStatus(ctx, in.WorkflowID, trace.StatusAwaitingApproval, ""); err != nil {
 		return fmt.Errorf("hitl gate: update status: %w", err)
 	}
 	stepIdx := nextTraceStepIndex(ctx, a.deps.Trace, in.WorkflowID)
+	outPayload := map[string]any{
+		"category":            in.Proposal.Category,
+		"suggested_labels":    in.Proposal.SuggestedLabels,
+		"needs_manual_triage": in.NeedsManualTriage,
+	}
+	if in.Patch != nil {
+		outPayload["patch_status"] = in.Patch.Status
+		if in.Patch.RunnerBackend != "" {
+			outPayload["runner_backend"] = in.Patch.RunnerBackend
+		}
+	}
 	if err := a.deps.Trace.RecordEvent(ctx, trace.Event{
 		WorkflowID: in.WorkflowID,
 		StepIndex:  stepIdx,
@@ -190,11 +304,7 @@ func (a *Activities) RecordHITLGateActivity(ctx context.Context, in RecordHITLGa
 		InputJSON: mustJSON(map[string]any{
 			"revision_round": in.RevisionRound,
 		}),
-		OutputJSON: mustJSON(map[string]any{
-			"category":            in.Proposal.Category,
-			"suggested_labels":    in.Proposal.SuggestedLabels,
-			"needs_manual_triage": in.NeedsManualTriage,
-		}),
+		OutputJSON: mustJSON(outPayload),
 	}); err != nil {
 		return fmt.Errorf("hitl gate: record event: %w", err)
 	}
@@ -361,12 +471,121 @@ func (a *Activities) ExecuteApprovedWritesActivity(ctx context.Context, in Execu
 		}
 	}
 
+	// Draft PR creation is strictly gated behind human approval, a verified
+	// Stage 3 patch, and !SkipPR. The 3rd single-use HMAC capability token binds
+	// the exact DiffSHA256 so the Write-Tier server rejects any tampered patch.
+	if in.Patch != nil && in.Patch.Status == sandbox.PatchStatusVerified && !in.SkipPR {
+		if strings.TrimSpace(in.Patch.UnifiedDiff) == "" {
+			return nil, fmt.Errorf("execute writes: verified patch has empty unified_diff")
+		}
+		headBranch := fmt.Sprintf("airlock/issue-%d", in.IssueNumber)
+		baseBranch := "main"
+		prTitle := buildDraftPRTitle(in.IssueNumber, in.IssueTitle, in.Patch.Explanation)
+		prBody := buildDraftPRBody(in.IssueNumber, in.WorkflowID, in.Patch)
+		diffSHA := mcp.HashStringSHA256(in.Patch.UnifiedDiff)
+		payloadHash := mcp.HashPayload(mcp.CreateDraftPRPayload{
+			Repo:        in.Repo,
+			IssueNumber: in.IssueNumber,
+			Title:       prTitle,
+			Body:        prBody,
+			HeadBranch:  headBranch,
+			BaseBranch:  baseBranch,
+			DiffSHA256:  diffSHA,
+		})
+		token, err := a.deps.TokenManager.Mint(ctx, mcp.ActionClaim{
+			WorkflowID:    in.WorkflowID,
+			Repo:          in.Repo,
+			IssueNumber:   in.IssueNumber,
+			Action:        mcp.ActionCreateDraftPR,
+			PayloadSHA256: payloadHash,
+		}, a.deps.WriteTokenTTL)
+		if err != nil {
+			return nil, fmt.Errorf("execute writes: mint draft PR token: %w", err)
+		}
+
+		res, err := writeSession.CallTool(ctx, &sdkmcp.CallToolParams{
+			Name: mcp.ActionCreateDraftPR,
+			Arguments: mcp.CreateDraftPRInput{
+				WorkflowID:    in.WorkflowID,
+				Repo:          in.Repo,
+				IssueNumber:   in.IssueNumber,
+				Title:         prTitle,
+				Body:          prBody,
+				HeadBranch:    headBranch,
+				BaseBranch:    baseBranch,
+				UnifiedDiff:   in.Patch.UnifiedDiff,
+				ApprovalToken: token,
+			},
+		})
+		if err := checkMCPToolResult(mcp.ActionCreateDraftPR, res, err); err != nil {
+			return nil, err
+		}
+
+		var prOut mcp.CreateDraftPROutput
+		_ = decodeMCPToolOutput(res, &prOut)
+		out.DraftPRCreated = true
+		out.DraftPRNumber = prOut.Number
+		out.DraftPRURL = prOut.HTMLURL
+
+		if err := a.recordWriteEvent(ctx, in.WorkflowID, mcp.ActionCreateDraftPR, map[string]any{
+			"workflow_id":    in.WorkflowID,
+			"repo":           in.Repo,
+			"issue_number":   in.IssueNumber,
+			"title":          prTitle,
+			"head_branch":    headBranch,
+			"base_branch":    baseBranch,
+			"diff_sha256":    diffSHA,
+			"payload_sha256": payloadHash,
+		}, prOut); err != nil {
+			return nil, err
+		}
+	}
+
 	if a.deps.Trace != nil {
 		if err := a.deps.Trace.UpdateRunStatus(ctx, in.WorkflowID, trace.StatusCompleted, ""); err != nil {
 			return nil, fmt.Errorf("execute writes: update status COMPLETED: %w", err)
 		}
 	}
 	return out, nil
+}
+
+func buildDraftPRTitle(issueNumber int, issueTitle, explanation string) string {
+	summary := strings.TrimSpace(issueTitle)
+	if summary == "" {
+		summary = strings.TrimSpace(explanation)
+	}
+	if summary == "" {
+		summary = "Automated sandbox-verified fix"
+	}
+	if idx := strings.IndexAny(summary, "\r\n"); idx >= 0 {
+		summary = strings.TrimSpace(summary[:idx])
+	}
+	const maxRunes = 100
+	runes := []rune(summary)
+	if len(runes) > maxRunes {
+		summary = string(runes[:maxRunes-3]) + "..."
+	}
+	return fmt.Sprintf("Fix #%d: %s", issueNumber, summary)
+}
+
+func buildDraftPRBody(issueNumber int, workflowID string, patch *sandbox.PatchProposal) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Automated draft PR generated and test-verified by Airlock.\n\n")
+	fmt.Fprintf(&b, "Fixes #%d\n\n", issueNumber)
+	if patch != nil && strings.TrimSpace(patch.Explanation) != "" {
+		fmt.Fprintf(&b, "## Summary\n%s\n\n", strings.TrimSpace(patch.Explanation))
+	}
+	if patch != nil && len(patch.TouchedFiles) > 0 {
+		b.WriteString("## Touched Files\n")
+		for _, f := range patch.TouchedFiles {
+			fmt.Fprintf(&b, "- `%s`\n", f)
+		}
+		b.WriteString("\n")
+	}
+	if patch != nil {
+		fmt.Fprintf(&b, "Workflow: `%s` | Runner: `%s` | Attempts: %d\n", workflowID, patch.RunnerBackend, patch.Attempts)
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func (a *Activities) recordWriteEvent(ctx context.Context, workflowID, toolName string, input, output any) error {

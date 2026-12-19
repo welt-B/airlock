@@ -25,6 +25,7 @@ import (
 	"github.com/airlock-dev/airlock/internal/llm"
 	"github.com/airlock-dev/airlock/internal/mcp"
 	"github.com/airlock-dev/airlock/internal/rag"
+	"github.com/airlock-dev/airlock/internal/sandbox"
 	"github.com/airlock-dev/airlock/internal/store"
 	"github.com/airlock-dev/airlock/internal/trace"
 	"github.com/airlock-dev/airlock/internal/workflow"
@@ -101,19 +102,28 @@ func (b *inProcessTemporalBridge) StartIssueWorkflow(_ context.Context, workflow
 		suite.SetLogger(temporallog.NewStructuredLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
 
 		env := suite.NewTestWorkflowEnvironment()
-		env.SetTestTimeout(30 * time.Second)
+		env.SetTestTimeout(2 * time.Minute)
 		env.SetStartWorkflowOptions(client.StartWorkflowOptions{
 			ID: workflowID,
 		})
 		env.RegisterWorkflow(workflow.IssueResolutionWorkflow)
 		env.RegisterActivity(b.acts)
 
-		// Pause virtual time at 2s (after Stage 1, 2, and 4 reach AWAITING_APPROVAL)
-		// until the HTTP POST /api/runs/{id}/decision endpoint delivers a signal.
-		env.RegisterDelayedCallback(func() {
+		// Poll virtual time (2s increments) until Stage 1-3 finish and the
+		// workflow pauses at AWAITING_APPROVAL, without blocking the Temporal
+		// test loop while long-running sandbox tests are still executing.
+		var pollForGate func()
+		pollForGate = func() {
+			if env.IsWorkflowCompleted() {
+				return
+			}
 			if val, err := env.QueryWorkflow(workflow.QueryWorkflowState); err == nil {
 				var snap workflow.WorkflowStateSnapshot
 				if err := val.Get(&snap); err == nil {
+					if snap.Status == trace.StatusInvestigating || snap.Status == trace.StatusTestingFix {
+						env.RegisterDelayedCallback(pollForGate, 2*time.Second)
+						return
+					}
 					run.mu.Lock()
 					run.gateStatus = snap.Status
 					run.mu.Unlock()
@@ -125,7 +135,8 @@ func (b *inProcessTemporalBridge) StartIssueWorkflow(_ context.Context, workflow
 			case <-run.cancelCh:
 				return
 			}
-		}, 2*time.Second)
+		}
+		env.RegisterDelayedCallback(pollForGate, 2*time.Second)
 
 		env.ExecuteWorkflow(workflow.IssueResolutionWorkflow, in)
 		if err := env.GetWorkflowError(); err != nil {
@@ -167,7 +178,7 @@ func (b *inProcessTemporalBridge) waitCompleted(t *testing.T, workflowID string)
 	}
 	select {
 	case <-run.doneCh:
-	case <-time.After(15 * time.Second):
+	case <-time.After(60 * time.Second):
 		t.Fatalf("timed out waiting for workflow %q goroutine to exit", workflowID)
 	}
 	run.mu.Lock()
@@ -230,13 +241,16 @@ func newE2EStack(t *testing.T) *e2eStack {
 		MaxContextTokens:   16000,
 		MaxAutoRepairs:     2,
 	})
+	fixer := agent.NewFixer(mockLLM, sandbox.NewLocalProcessRunner(60*time.Second), traceSvc)
 	acts := workflow.NewActivities(workflow.ActivityDeps{
-		Provider:      demoProv,
-		RAG:           ragEngine,
-		Investigator:  investigator,
-		TokenManager:  tokenMgr,
-		Trace:         traceSvc,
-		WriteTokenTTL: 5 * time.Minute,
+		Provider:       demoProv,
+		RAG:            ragEngine,
+		Investigator:   investigator,
+		Fixer:          fixer,
+		TokenManager:   tokenMgr,
+		Trace:          traceSvc,
+		WriteTokenTTL:  5 * time.Minute,
+		MaxFixAttempts: 3,
 	})
 
 	bridge := newInProcessTemporalBridge(t, acts)
@@ -313,7 +327,7 @@ func (s *e2eStack) doJSON(t *testing.T, method, path string, body any, wantStatu
 
 func (s *e2eStack) waitForRunStatus(t *testing.T, wfID string, want trace.RunStatus) RunDetailResponse {
 	t.Helper()
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(60 * time.Second)
 	httpClient := &http.Client{Timeout: 5 * time.Second}
 	var lastStatus string
 	for time.Now().Before(deadline) {
@@ -540,4 +554,59 @@ func TestE2E_HTTPTriggerToTemporalHITLApprovalAndDemoWrite(t *testing.T) {
 			t.Fatalf("expected hitl_decision=1 and write_action=0 after cancel, got %+v", cancelTypes)
 		}
 	})
+}
+
+func TestE2E_CodeFixModeProducesVerifiedDiffAndDraftPROverHTTP(t *testing.T) {
+	stack := newE2EStack(t)
+
+	var triggerResp struct {
+		WorkflowID string `json:"workflow_id"`
+	}
+	stack.doJSON(t, http.MethodPost, "/api/runs", map[string]any{
+		"repo":            github.DemoRepoName,
+		"issue_number":    1,
+		"enable_code_fix": true,
+	}, http.StatusAccepted, &triggerResp)
+	wfID := triggerResp.WorkflowID
+
+	gateDetail := stack.waitForRunStatus(t, wfID, trace.StatusAwaitingApproval)
+	if gateDetail.Patch == nil || gateDetail.Patch.Status != sandbox.PatchStatusVerified {
+		t.Fatalf("expected verified patch at AWAITING_APPROVAL, got %+v", gateDetail.Patch)
+	}
+	if strings.TrimSpace(gateDetail.Patch.UnifiedDiff) == "" {
+		t.Fatalf("expected non-empty unified_diff at AWAITING_APPROVAL, got %+v", gateDetail.Patch)
+	}
+
+	// Ensure zero draft PRs exist before approval.
+	ctx := context.Background()
+	prsBefore, err := stack.provider.ListPullRequests(ctx, github.DemoRepoName)
+	if err != nil {
+		t.Fatalf("ListPullRequests before approval: %v", err)
+	}
+	if len(prsBefore) != 0 {
+		t.Fatalf("expected 0 draft PRs before approval, got %+v", prsBefore)
+	}
+
+	stack.doJSON(t, http.MethodPost, "/api/runs/"+wfID+"/decision", map[string]any{
+		"action":   workflow.ActionApprove,
+		"reviewer": "e2e-codefix-reviewer",
+	}, http.StatusAccepted, nil)
+
+	doneDetail := stack.waitForRunStatus(t, wfID, trace.StatusCompleted)
+	stack.bridge.waitCompleted(t, wfID)
+
+	if doneDetail.DraftPR == nil || doneDetail.DraftPR.HTMLURL == "" || !doneDetail.DraftPR.Draft {
+		t.Fatalf("expected DraftPR metadata on completed RunDetailResponse, got %+v", doneDetail.DraftPR)
+	}
+
+	prsAfter, err := stack.provider.ListPullRequests(ctx, github.DemoRepoName)
+	if err != nil {
+		t.Fatalf("ListPullRequests after approval: %v", err)
+	}
+	if len(prsAfter) != 1 || !prsAfter[0].Draft || prsAfter[0].HTMLURL != doneDetail.DraftPR.HTMLURL {
+		t.Fatalf("expected 1 persisted draft PR in DemoProvider matching %q, got %+v", doneDetail.DraftPR.HTMLURL, prsAfter)
+	}
+	if got := stack.countConsumedNonces(t); got != 3 {
+		t.Fatalf("consumed approval nonces = %d, want 3 (comment + labels + draft PR)", got)
+	}
 }

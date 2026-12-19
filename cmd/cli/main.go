@@ -146,6 +146,7 @@ func runTrigger(args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("trigger", stderr)
 	repo := fs.String("repo", "", "Repository in owner/name format (required)")
 	issueNum := fs.Int("issue", 0, "Issue number (required, > 0)")
+	enableCodeFix := fs.Bool("enable-code-fix", false, "Enable Stage 3 sandboxed code fix and Draft PR proposal")
 	serverURL := fs.String("server", defaultServer(), "Airlock HTTP API base URL")
 	if code, done := parseFlags(fs, args); done {
 		return code
@@ -163,6 +164,13 @@ func runTrigger(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	enableCodeFixSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "enable-code-fix" {
+			enableCodeFixSet = true
+		}
+	})
+
 	var resp struct {
 		WorkflowID     string `json:"workflow_id"`
 		RunID          string `json:"run_id"`
@@ -171,6 +179,9 @@ func runTrigger(args []string, stdout, stderr io.Writer) int {
 	payload := map[string]any{
 		"repo":         repoTrimmed,
 		"issue_number": *issueNum,
+	}
+	if enableCodeFixSet {
+		payload["enable_code_fix"] = *enableCodeFix
 	}
 	if err := doJSON(http.MethodPost, endpoint, payload, &resp, http.StatusAccepted, http.StatusOK); err != nil {
 		fmt.Fprintf(stderr, "airlock trigger: %v\n", err)
@@ -330,9 +341,44 @@ func runInspect(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "Draft Comment:\n%s\n", p.DraftComment)
 		}
 	}
+	if detail.Patch != nil {
+		p := detail.Patch
+		fmt.Fprintln(stdout)
+		fmt.Fprintf(stdout, "Patch:    status=%s", p.Status)
+		if p.RunnerBackend != "" {
+			fmt.Fprintf(stdout, " backend=%s", p.RunnerBackend)
+		}
+		if p.Attempts > 0 {
+			fmt.Fprintf(stdout, " attempts=%d", p.Attempts)
+		}
+		fmt.Fprintln(stdout)
+		if p.Explanation != "" {
+			fmt.Fprintf(stdout, "Summary:  %s\n", p.Explanation)
+		}
+		if p.FailureReason != "" {
+			fmt.Fprintf(stdout, "Reason:   %s\n", p.FailureReason)
+		}
+		if len(p.TouchedFiles) > 0 {
+			fmt.Fprintf(stdout, "Files:    %s\n", strings.Join(p.TouchedFiles, ", "))
+		}
+		if strings.TrimSpace(p.UnifiedDiff) != "" {
+			fmt.Fprintf(stdout, "Diff:\n%s\n", strings.TrimRight(p.UnifiedDiff, "\r\n"))
+		}
+	}
+	if detail.DraftPR != nil {
+		pr := detail.DraftPR
+		fmt.Fprintln(stdout)
+		fmt.Fprintf(stdout, "Draft PR: #%d %s (%s -> %s)\n", pr.Number, pr.Title, pr.HeadBranch, pr.BaseBranch)
+		if pr.HTMLURL != "" {
+			fmt.Fprintf(stdout, "PR URL:   %s\n", pr.HTMLURL)
+		}
+	}
 	if detail.Decision != nil {
 		fmt.Fprintln(stdout)
 		fmt.Fprintf(stdout, "Decision: action=%s reviewer=%s\n", detail.Decision.Action, detail.Decision.Reviewer)
+		if detail.Decision.SkipPR {
+			fmt.Fprintln(stdout, "Skip PR:  true")
+		}
 		if detail.Decision.Feedback != "" {
 			fmt.Fprintf(stdout, "Feedback: %s\n", detail.Decision.Feedback)
 		}
@@ -366,6 +412,7 @@ type decisionRequest struct {
 	Feedback        string    `json:"feedback,omitempty"`
 	OverrideComment string    `json:"override_comment,omitempty"`
 	OverrideLabels  *[]string `json:"override_labels,omitempty"`
+	SkipPR          bool      `json:"skip_pr,omitempty"`
 }
 
 func runApprove(args []string, stdout, stderr io.Writer) int {
@@ -373,6 +420,7 @@ func runApprove(args []string, stdout, stderr io.Writer) int {
 	workflowID := fs.String("workflow-id", "", "Workflow ID to approve (required)")
 	comment := fs.String("comment", "", "Optional override comment body")
 	labelsCSV := fs.String("labels", "", "Optional comma-separated override labels (pass \"\" to clear all labels)")
+	skipPR := fs.Bool("skip-pr", false, "Post approved comment/labels only and skip creating a Draft PR")
 	reviewer := fs.String("reviewer", "cli", "Reviewer identity recorded in audit trail")
 	serverURL := fs.String("server", defaultServer(), "Airlock HTTP API base URL")
 	if code, done := parseFlags(fs, args); done {
@@ -396,6 +444,7 @@ func runApprove(args []string, stdout, stderr io.Writer) int {
 		Action:          workflow.ActionApprove,
 		Reviewer:        strings.TrimSpace(*reviewer),
 		OverrideComment: *comment,
+		SkipPR:          *skipPR,
 	}
 	if labelsSet {
 		// Omit override_labels unless --labels was explicitly passed so the server
@@ -481,6 +530,7 @@ func runEvalCaseCmd(args []string, stdout, stderr io.Writer) int {
 	outputPath := fs.String("output", "", "Optional output JSON path (defaults to stdout)")
 	autoDecision := fs.String("auto-decision", "", "Optional override: approve, cancel, or none")
 	llmMode := fs.String("llm-mode", "", "Optional override: mock or live")
+	enableCodeFix := fs.Bool("enable-code-fix", false, "Optional override: enable Stage 3 sandboxed code fix")
 	if code, done := parseFlags(fs, args); done {
 		return code
 	}
@@ -501,20 +551,23 @@ func runEvalCaseCmd(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	cfg, err := config.LoadFromEnv()
+	if err != nil {
+		fmt.Fprintf(stderr, "airlock eval-case: load config: %v\n", err)
+		return 1
+	}
+
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "auto-decision":
 			spec.AutoDecision = *autoDecision
 		case "llm-mode":
 			spec.LLMMode = *llmMode
+		case "enable-code-fix":
+			spec.EnableCodeFix = *enableCodeFix
+			cfg.EnableCodeFix = *enableCodeFix
 		}
 	})
-
-	cfg, err := config.LoadFromEnv()
-	if err != nil {
-		fmt.Fprintf(stderr, "airlock eval-case: load config: %v\n", err)
-		return 1
-	}
 
 	out, err := RunEvalCase(context.Background(), spec, cfg)
 	if err != nil {

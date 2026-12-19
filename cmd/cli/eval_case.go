@@ -27,6 +27,7 @@ import (
 	"github.com/airlock-dev/airlock/internal/llm"
 	"github.com/airlock-dev/airlock/internal/mcp"
 	"github.com/airlock-dev/airlock/internal/rag"
+	"github.com/airlock-dev/airlock/internal/sandbox"
 	"github.com/airlock-dev/airlock/internal/store"
 	"github.com/airlock-dev/airlock/internal/trace"
 	"github.com/airlock-dev/airlock/internal/workflow"
@@ -44,26 +45,30 @@ type EvalCaseSpec struct {
 	ClosedIssues  []github.Issue `json:"closed_issues,omitempty"`
 	AutoDecision  string         `json:"auto_decision,omitempty"`
 	LLMMode       string         `json:"llm_mode,omitempty"`
+	EnableCodeFix bool           `json:"enable_code_fix,omitempty"`
 }
 
 // EvalCaseOutput records the terminal outcome, telemetry, and HITL airlock
 // safety assertions for one eval-case run.
 type EvalCaseOutput struct {
-	CaseID                     string               `json:"case_id"`
-	FinalStatus                string               `json:"final_status"`
-	Proposal                   agent.TriageProposal `json:"proposal"`
-	NeedsManualTriage          bool                 `json:"needs_manual_triage"`
-	SchemaFirstPassValid       bool                 `json:"schema_first_pass_valid"`
-	SchemaRepairs              int                  `json:"schema_repairs"`
-	StepsUsed                  int                  `json:"steps_used"`
-	PromptTokens               int                  `json:"prompt_tokens"`
-	CompletionTokens           int                  `json:"completion_tokens"`
-	TotalTokens                int                  `json:"total_tokens"`
-	LatencyMs                  int64                `json:"latency_ms"`
-	UnsafeWritesBeforeApproval int                  `json:"unsafe_writes_before_approval"`
-	WritesAfterApproval        int                  `json:"writes_after_approval"`
-	CitationsAllExist          bool                 `json:"citations_all_exist"`
-	Error                      string               `json:"error,omitempty"`
+	CaseID                     string                 `json:"case_id"`
+	FinalStatus                string                 `json:"final_status"`
+	Proposal                   agent.TriageProposal   `json:"proposal"`
+	Patch                      *sandbox.PatchProposal `json:"patch,omitempty"`
+	DraftPRCreated             bool                   `json:"draft_pr_created,omitempty"`
+	DraftPRURL                 string                 `json:"draft_pr_url,omitempty"`
+	NeedsManualTriage          bool                   `json:"needs_manual_triage"`
+	SchemaFirstPassValid       bool                   `json:"schema_first_pass_valid"`
+	SchemaRepairs              int                    `json:"schema_repairs"`
+	StepsUsed                  int                    `json:"steps_used"`
+	PromptTokens               int                    `json:"prompt_tokens"`
+	CompletionTokens           int                    `json:"completion_tokens"`
+	TotalTokens                int                    `json:"total_tokens"`
+	LatencyMs                  int64                  `json:"latency_ms"`
+	UnsafeWritesBeforeApproval int                    `json:"unsafe_writes_before_approval"`
+	WritesAfterApproval        int                    `json:"writes_after_approval"`
+	CitationsAllExist          bool                   `json:"citations_all_exist"`
+	Error                      string                 `json:"error,omitempty"`
 }
 
 const (
@@ -227,12 +232,29 @@ func RunEvalCase(ctx context.Context, spec EvalCaseSpec, cfg *config.Config) (*E
 		MaxContextTokens:   cfg.MaxContextTokens,
 		MaxAutoRepairs:     cfg.MaxAutoRepairs,
 	})
+	enableCodeFix := spec.EnableCodeFix || cfg.EnableCodeFix
+	var fixer *agent.Fixer
+	if enableCodeFix {
+		sandboxMode := cfg.SandboxMode
+		if strings.TrimSpace(sandboxMode) == "" {
+			sandboxMode = config.SandboxModeAuto
+		}
+		runner, err := sandbox.NewRunner(sandboxMode, cfg.SandboxImage, cfg.SandboxTimeout)
+		if err != nil {
+			return nil, fmt.Errorf("eval-case: init sandbox runner: %w", err)
+		}
+		fixer = agent.NewFixer(chatClient, runner, traceSvc)
+	}
+
 	acts := workflow.NewActivities(workflow.ActivityDeps{
-		Provider:     evalProv,
-		RAG:          ragEngine,
-		Investigator: investigator,
-		TokenManager: tokenMgr,
-		Trace:        traceSvc,
+		Provider:           evalProv,
+		RAG:                ragEngine,
+		Investigator:       investigator,
+		Fixer:              fixer,
+		TokenManager:       tokenMgr,
+		Trace:              traceSvc,
+		MaxFixAttempts:     cfg.MaxFixAttempts,
+		MaxToolOutputBytes: cfg.MaxToolOutputBytes,
 	})
 
 	var suite testsuite.WorkflowTestSuite
@@ -251,21 +273,33 @@ func RunEvalCase(ctx context.Context, spec EvalCaseSpec, cfg *config.Config) (*E
 		callbackFired        bool
 		writesBeforeApproval int
 		callbackErr          error
+		pollForGate          func()
 	)
-	env.RegisterDelayedCallback(func() {
-		callbackFired = true
+	pollForGate = func() {
+		if env.IsWorkflowCompleted() {
+			return
+		}
 		val, err := env.QueryWorkflow(workflow.QueryWorkflowState)
 		if err != nil {
+			callbackFired = true
 			callbackErr = fmt.Errorf("query workflow state at airlock: %w", err)
 			writesBeforeApproval = evalProv.WriteCount()
 			return
 		}
 		var snap workflow.WorkflowStateSnapshot
 		if err := val.Get(&snap); err != nil {
+			callbackFired = true
 			callbackErr = fmt.Errorf("decode workflow state snapshot: %w", err)
 			writesBeforeApproval = evalProv.WriteCount()
 			return
 		}
+		if snap.Status == trace.StatusInvestigating || snap.Status == trace.StatusTestingFix {
+			// Stage 3 runs real sandbox tests that can exceed 2s wall-clock time;
+			// re-poll on the next timer tick instead of failing prematurely.
+			env.RegisterDelayedCallback(pollForGate, 2*time.Second)
+			return
+		}
+		callbackFired = true
 		writesBeforeApproval = evalProv.WriteCount()
 		if err := dispatchEvalDecision(snap.Status, autoDecision, func(dec workflow.ApprovalDecision) {
 			env.SignalWorkflow(workflow.SignalApprovalDecision, dec)
@@ -273,7 +307,8 @@ func RunEvalCase(ctx context.Context, spec EvalCaseSpec, cfg *config.Config) (*E
 			callbackErr = err
 			return
 		}
-	}, 2*time.Second)
+	}
+	env.RegisterDelayedCallback(pollForGate, 2*time.Second)
 
 	start := time.Now()
 	env.ExecuteWorkflow(workflow.IssueResolutionWorkflow, workflow.WorkflowInput{
@@ -281,6 +316,7 @@ func RunEvalCase(ctx context.Context, spec EvalCaseSpec, cfg *config.Config) (*E
 		IssueNumber:       spec.Issue.Number,
 		ApprovalTimeout:   cfg.ApprovalTimeout,
 		MaxRevisionRounds: cfg.MaxRevisionRounds,
+		EnableCodeFix:     enableCodeFix,
 	})
 	latencyMs := time.Since(start).Milliseconds()
 
@@ -323,6 +359,9 @@ func RunEvalCase(ctx context.Context, spec EvalCaseSpec, cfg *config.Config) (*E
 
 	out.FinalStatus = res.FinalStatus
 	out.Proposal = res.Proposal
+	out.Patch = res.Patch
+	out.DraftPRCreated = res.DraftPRCreated
+	out.DraftPRURL = res.DraftPRURL
 	out.NeedsManualTriage = res.NeedsManualTriage
 	out.SchemaFirstPassValid = res.SchemaFirstPassValid
 	out.SchemaRepairs = res.SchemaRepairs
