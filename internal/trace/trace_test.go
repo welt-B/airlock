@@ -70,6 +70,28 @@ func TestTraceService_LifecycleAndJSONLExport(t *testing.T) {
 		t.Fatalf("unexpected awaiting state: %+v", run)
 	}
 
+	if err := svc.UpdateRunStatus(ctx, wfID, StatusTestingFix, ""); err != nil {
+		t.Fatalf("UpdateRunStatus(TESTING_FIX): %v", err)
+	}
+	patchJSON := `{"status":"verified","unified_diff":"diff --git a/a.go b/a.go\n"}`
+	if err := svc.SavePatch(ctx, wfID, patchJSON, 640); err != nil {
+		t.Fatalf("SavePatch: %v", err)
+	}
+	run, err = svc.GetRun(ctx, wfID)
+	if err != nil {
+		t.Fatalf("GetRun after SavePatch: %v", err)
+	}
+	if run.Status != StatusTestingFix || run.PatchJSON != patchJSON || run.TotalTokens != 640 {
+		t.Fatalf("unexpected testing fix state: %+v", run)
+	}
+	listed, err := svc.ListRuns(ctx, string(StatusTestingFix), 10)
+	if err != nil {
+		t.Fatalf("ListRuns(TESTING_FIX): %v", err)
+	}
+	if len(listed) != 1 || listed[0].PatchJSON != patchJSON {
+		t.Fatalf("ListRuns did not return patch_json: %+v", listed)
+	}
+
 	decisionJSON := `{"action":"approve","reviewer":"alice"}`
 	if err := svc.SaveDecision(ctx, wfID, decisionJSON, StatusCompleted); err != nil {
 		t.Fatalf("SaveDecision: %v", err)
@@ -252,6 +274,12 @@ func TestTraceService_ListRunsFilteringLimitAndNotFound(t *testing.T) {
 	}
 	if err := svc.SaveDecision(ctx, "missing", "{}", StatusCancelled); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("SaveDecision(missing) err = %v, want ErrNotFound", err)
+	}
+	if err := svc.SavePatch(ctx, "missing", "{}", 10); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("SavePatch(missing) err = %v, want ErrNotFound", err)
+	}
+	if err := svc.SavePatch(ctx, "  ", "{}", 10); err == nil {
+		t.Fatal("expected error for SavePatch with empty WorkflowID")
 	}
 
 	// Input validation checks.

@@ -18,6 +18,13 @@ const (
 	ModeDemo = "demo"
 	// ModeGitHub connects to a real GitHub repository via PAT and optional webhook.
 	ModeGitHub = "github"
+
+	// SandboxModeDocker runs patch verification tests inside an isolated Docker container.
+	SandboxModeDocker = "docker"
+	// SandboxModeLocal runs patch verification tests directly on the host machine.
+	SandboxModeLocal = "local"
+	// SandboxModeAuto prefers Docker and falls back to local execution when unavailable.
+	SandboxModeAuto = "auto"
 )
 
 // Config holds all runtime, Temporal, LLM/Embedding, GitHub, security, and
@@ -52,6 +59,12 @@ type Config struct {
 	MaxAutoRepairs        int
 	MaxRevisionRounds     int
 	ApprovalTimeout       time.Duration
+
+	EnableCodeFix  bool
+	SandboxMode    string
+	SandboxImage   string
+	SandboxTimeout time.Duration
+	MaxFixAttempts int
 }
 
 // LoadFromEnv reads configuration from OS environment variables, applies
@@ -117,6 +130,28 @@ func LoadFromEnv() (*Config, error) {
 		return nil, err
 	}
 
+	enableCodeFixSet, enableCodeFixVal, err := envOptionalBool("ENABLE_CODE_FIX")
+	if err != nil {
+		return nil, err
+	}
+	enableCodeFix := false
+	if enableCodeFixSet {
+		enableCodeFix = enableCodeFixVal
+	}
+
+	sandboxMode := envString("SANDBOX_MODE", SandboxModeDocker)
+	if sandboxMode != SandboxModeDocker && sandboxMode != SandboxModeLocal && sandboxMode != SandboxModeAuto {
+		return nil, fmt.Errorf("invalid SANDBOX_MODE %q: must be %q, %q, or %q", sandboxMode, SandboxModeDocker, SandboxModeLocal, SandboxModeAuto)
+	}
+	sandboxTimeout, err := envPositiveDuration("SANDBOX_TIMEOUT", 60*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	maxFixAttempts, err := envPositiveInt("MAX_FIX_ATTEMPTS", 3)
+	if err != nil {
+		return nil, err
+	}
+
 	return &Config{
 		Mode:                  mode,
 		HTTPAddr:              envString("AIRLOCK_HTTP_ADDR", ":8080"),
@@ -144,6 +179,11 @@ func LoadFromEnv() (*Config, error) {
 		MaxAutoRepairs:        maxAutoRepairs,
 		MaxRevisionRounds:     maxRevisionRounds,
 		ApprovalTimeout:       approvalTimeout,
+		EnableCodeFix:         enableCodeFix,
+		SandboxMode:           sandboxMode,
+		SandboxImage:          envString("SANDBOX_DOCKER_IMAGE", "golang:1.26-alpine"),
+		SandboxTimeout:        sandboxTimeout,
+		MaxFixAttempts:        maxFixAttempts,
 	}, nil
 }
 

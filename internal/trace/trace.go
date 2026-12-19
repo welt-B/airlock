@@ -21,6 +21,7 @@ type RunStatus string
 
 const (
 	StatusInvestigating    RunStatus = "INVESTIGATING"
+	StatusTestingFix       RunStatus = "TESTING_FIX"
 	StatusAwaitingApproval RunStatus = "AWAITING_APPROVAL"
 	StatusCompleted        RunStatus = "COMPLETED"
 	StatusCancelled        RunStatus = "CANCELLED"
@@ -43,6 +44,7 @@ type RunRecord struct {
 	IssueTitle    string    `json:"issue_title"`
 	Status        RunStatus `json:"status"`
 	ProposalJSON  string    `json:"proposal_json"`
+	PatchJSON     string    `json:"patch_json,omitempty"`
 	DecisionJSON  string    `json:"decision_json"`
 	RevisionRound int       `json:"revision_round"`
 	TotalTokens   int       `json:"total_tokens"`
@@ -99,15 +101,16 @@ func (s *Service) UpsertRun(ctx context.Context, rec RunRecord) error {
 	_, err := s.store.DB().ExecContext(ctx, `
 		INSERT INTO workflow_runs (
 			workflow_id, repo, issue_number, issue_title, status,
-			proposal_json, decision_json, revision_round, total_tokens,
+			proposal_json, patch_json, decision_json, revision_round, total_tokens,
 			error_text, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(workflow_id) DO UPDATE SET
 			repo           = excluded.repo,
 			issue_number   = excluded.issue_number,
 			issue_title    = excluded.issue_title,
 			status         = excluded.status,
 			proposal_json  = excluded.proposal_json,
+			patch_json     = excluded.patch_json,
 			decision_json  = excluded.decision_json,
 			revision_round = excluded.revision_round,
 			total_tokens   = excluded.total_tokens,
@@ -115,7 +118,7 @@ func (s *Service) UpsertRun(ctx context.Context, rec RunRecord) error {
 			updated_at     = excluded.updated_at
 	`,
 		rec.WorkflowID, rec.Repo, rec.IssueNumber, rec.IssueTitle, string(rec.Status),
-		rec.ProposalJSON, rec.DecisionJSON, rec.RevisionRound, rec.TotalTokens,
+		rec.ProposalJSON, rec.PatchJSON, rec.DecisionJSON, rec.RevisionRound, rec.TotalTokens,
 		rec.ErrorText, createdAt, updatedAt,
 	)
 	if err != nil {
@@ -157,6 +160,23 @@ func (s *Service) SaveProposal(ctx context.Context, workflowID, proposalJSON str
 	return requireUpdated(res, workflowID)
 }
 
+// SavePatch persists the latest PatchProposal JSON and cumulative token count
+// for a workflow run.
+func (s *Service) SavePatch(ctx context.Context, workflowID, patchJSON string, totalTokens int) error {
+	if strings.TrimSpace(workflowID) == "" {
+		return fmt.Errorf("trace: workflow_id must not be empty")
+	}
+	res, err := s.store.DB().ExecContext(ctx, `
+		UPDATE workflow_runs
+		SET patch_json = ?, total_tokens = ?, updated_at = ?
+		WHERE workflow_id = ?
+	`, patchJSON, totalTokens, time.Now().UTC(), workflowID)
+	if err != nil {
+		return fmt.Errorf("trace: save patch for %q: %w", workflowID, err)
+	}
+	return requireUpdated(res, workflowID)
+}
+
 // SaveDecision records a human reviewer's approval/rejection/cancel payload
 // alongside the resulting workflow status.
 func (s *Service) SaveDecision(ctx context.Context, workflowID, decisionJSON string, status RunStatus) error {
@@ -184,13 +204,13 @@ func (s *Service) GetRun(ctx context.Context, workflowID string) (*RunRecord, er
 	err := s.store.DB().QueryRowContext(ctx, `
 		SELECT
 			workflow_id, repo, issue_number, issue_title, status,
-			proposal_json, decision_json, revision_round, total_tokens,
+			proposal_json, patch_json, decision_json, revision_round, total_tokens,
 			error_text, created_at, updated_at
 		FROM workflow_runs
 		WHERE workflow_id = ?
 	`, workflowID).Scan(
 		&rec.WorkflowID, &rec.Repo, &rec.IssueNumber, &rec.IssueTitle, &status,
-		&rec.ProposalJSON, &rec.DecisionJSON, &rec.RevisionRound, &rec.TotalTokens,
+		&rec.ProposalJSON, &rec.PatchJSON, &rec.DecisionJSON, &rec.RevisionRound, &rec.TotalTokens,
 		&rec.ErrorText, &rec.CreatedAt, &rec.UpdatedAt,
 	)
 	if err != nil {
@@ -219,7 +239,7 @@ func (s *Service) ListRuns(ctx context.Context, statusFilter string, limit int) 
 		rows, err = s.store.DB().QueryContext(ctx, `
 			SELECT
 				workflow_id, repo, issue_number, issue_title, status,
-				proposal_json, decision_json, revision_round, total_tokens,
+				proposal_json, patch_json, decision_json, revision_round, total_tokens,
 				error_text, created_at, updated_at
 			FROM workflow_runs
 			WHERE status = ?
@@ -230,7 +250,7 @@ func (s *Service) ListRuns(ctx context.Context, statusFilter string, limit int) 
 		rows, err = s.store.DB().QueryContext(ctx, `
 			SELECT
 				workflow_id, repo, issue_number, issue_title, status,
-				proposal_json, decision_json, revision_round, total_tokens,
+				proposal_json, patch_json, decision_json, revision_round, total_tokens,
 				error_text, created_at, updated_at
 			FROM workflow_runs
 			ORDER BY updated_at DESC, created_at DESC, workflow_id ASC
@@ -248,7 +268,7 @@ func (s *Service) ListRuns(ctx context.Context, statusFilter string, limit int) 
 		var status string
 		if err := rows.Scan(
 			&rec.WorkflowID, &rec.Repo, &rec.IssueNumber, &rec.IssueTitle, &status,
-			&rec.ProposalJSON, &rec.DecisionJSON, &rec.RevisionRound, &rec.TotalTokens,
+			&rec.ProposalJSON, &rec.PatchJSON, &rec.DecisionJSON, &rec.RevisionRound, &rec.TotalTokens,
 			&rec.ErrorText, &rec.CreatedAt, &rec.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("trace: scan run: %w", err)

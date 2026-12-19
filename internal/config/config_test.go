@@ -34,6 +34,11 @@ func clearAirlockEnv(t *testing.T) {
 		"MAX_AUTO_REPAIRS",
 		"MAX_REVISION_ROUNDS",
 		"APPROVAL_TIMEOUT",
+		"ENABLE_CODE_FIX",
+		"SANDBOX_MODE",
+		"SANDBOX_DOCKER_IMAGE",
+		"SANDBOX_TIMEOUT",
+		"MAX_FIX_ATTEMPTS",
 	}
 	for _, k := range keys {
 		t.Setenv(k, "")
@@ -69,6 +74,64 @@ func TestLoadFromEnv_DefaultsToDemoModeAndSpecBudgets(t *testing.T) {
 	}
 	if cfg.ApprovalTimeout != 72*time.Hour {
 		t.Fatalf("got timeout %v, want 72h", cfg.ApprovalTimeout)
+	}
+	if cfg.EnableCodeFix {
+		t.Fatal("expected EnableCodeFix=false by default")
+	}
+	if cfg.SandboxMode != SandboxModeDocker {
+		t.Fatalf("got SandboxMode %q, want %q", cfg.SandboxMode, SandboxModeDocker)
+	}
+	if cfg.SandboxImage != "golang:1.26-alpine" {
+		t.Fatalf("got SandboxImage %q, want %q", cfg.SandboxImage, "golang:1.26-alpine")
+	}
+	if cfg.SandboxTimeout != 60*time.Second {
+		t.Fatalf("got SandboxTimeout %v, want 60s", cfg.SandboxTimeout)
+	}
+	if cfg.MaxFixAttempts != 3 {
+		t.Fatalf("got MaxFixAttempts %d, want 3", cfg.MaxFixAttempts)
+	}
+}
+
+func TestLoadFromEnv_SandboxOverridesAndValidation(t *testing.T) {
+	for _, mode := range []string{SandboxModeDocker, SandboxModeLocal, SandboxModeAuto} {
+		t.Run("mode_"+mode, func(t *testing.T) {
+			clearAirlockEnv(t)
+			t.Setenv("ENABLE_CODE_FIX", "true")
+			t.Setenv("SANDBOX_MODE", mode)
+			t.Setenv("SANDBOX_DOCKER_IMAGE", "golang:1.26-bookworm")
+			t.Setenv("SANDBOX_TIMEOUT", "90s")
+			t.Setenv("MAX_FIX_ATTEMPTS", "5")
+
+			cfg, err := LoadFromEnv()
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !cfg.EnableCodeFix || cfg.SandboxMode != mode || cfg.SandboxImage != "golang:1.26-bookworm" || cfg.SandboxTimeout != 90*time.Second || cfg.MaxFixAttempts != 5 {
+				t.Fatalf("unexpected sandbox config: %+v", cfg)
+			}
+		})
+	}
+
+	invalid := []struct {
+		name string
+		key  string
+		val  string
+	}{
+		{"bad_enable_code_fix", "ENABLE_CODE_FIX", "yesplease"},
+		{"bad_sandbox_mode", "SANDBOX_MODE", "kubernetes"},
+		{"zero_sandbox_timeout", "SANDBOX_TIMEOUT", "0s"},
+		{"bad_sandbox_timeout", "SANDBOX_TIMEOUT", "soon"},
+		{"zero_max_fix_attempts", "MAX_FIX_ATTEMPTS", "0"},
+		{"negative_max_fix_attempts", "MAX_FIX_ATTEMPTS", "-2"},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			clearAirlockEnv(t)
+			t.Setenv(tc.key, tc.val)
+			if _, err := LoadFromEnv(); err == nil {
+				t.Fatalf("expected error for %s=%q", tc.key, tc.val)
+			}
+		})
 	}
 }
 

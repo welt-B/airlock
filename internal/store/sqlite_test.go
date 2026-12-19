@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -55,6 +56,7 @@ func TestStore_OpenEnablesFTS5AndConcurrentWALWrites(t *testing.T) {
 		"rag_chunks_fts",
 		"demo_issues",
 		"demo_comments",
+		"demo_pull_requests",
 		"used_approval_nonces",
 	}
 	for _, tbl := range wantTables {
@@ -167,4 +169,91 @@ func TestStore_OpenMemoryAndRejectsEmptyPath(t *testing.T) {
 	if count != 1 {
 		t.Fatalf("got %d matches, want 1", count)
 	}
+}
+
+func TestStore_MigratesM1WorkflowRunsWithoutPatchJSON(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "m1_legacy.db")
+
+	// Simulate an existing Milestone 1 database whose workflow_runs table lacks patch_json.
+	legacyDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open legacy: %v", err)
+	}
+	now := time.Date(2026, 12, 18, 8, 0, 0, 0, time.UTC)
+	_, err = legacyDB.Exec(`CREATE TABLE workflow_runs (
+		workflow_id    TEXT PRIMARY KEY,
+		repo           TEXT NOT NULL,
+		issue_number   INTEGER NOT NULL,
+		issue_title    TEXT NOT NULL DEFAULT '',
+		status         TEXT NOT NULL,
+		proposal_json  TEXT NOT NULL DEFAULT '',
+		decision_json  TEXT NOT NULL DEFAULT '',
+		revision_round INTEGER NOT NULL DEFAULT 0,
+		total_tokens   INTEGER NOT NULL DEFAULT 0,
+		error_text     TEXT NOT NULL DEFAULT '',
+		created_at     DATETIME NOT NULL,
+		updated_at     DATETIME NOT NULL
+	)`)
+	if err != nil {
+		_ = legacyDB.Close()
+		t.Fatalf("create legacy workflow_runs: %v", err)
+	}
+	_, err = legacyDB.Exec(
+		`INSERT INTO workflow_runs (workflow_id, repo, issue_number, issue_title, status, proposal_json, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		"wf-legacy-1", "demo/ordergate", 1, "Legacy TTL issue", "COMPLETED", `{"summary":"existing"}`, now, now,
+	)
+	if err != nil {
+		_ = legacyDB.Close()
+		t.Fatalf("insert legacy row: %v", err)
+	}
+	if err := legacyDB.Close(); err != nil {
+		t.Fatalf("close legacy db: %v", err)
+	}
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open migrated db: %v", err)
+	}
+	defer st.Close()
+
+	// Existing row must remain intact with patch_json defaulted to empty string.
+	var title, proposal, patch string
+	err = st.DB().QueryRow(
+		`SELECT issue_title, proposal_json, patch_json FROM workflow_runs WHERE workflow_id = ?`,
+		"wf-legacy-1",
+	).Scan(&title, &proposal, &patch)
+	if err != nil {
+		t.Fatalf("query migrated row: %v", err)
+	}
+	if title != "Legacy TTL issue" || proposal != `{"summary":"existing"}` || patch != "" {
+		t.Fatalf("unexpected migrated row: title=%q proposal=%q patch=%q", title, proposal, patch)
+	}
+
+	// demo_pull_requests table and index must exist and accept inserts.
+	_, err = st.DB().Exec(
+		`INSERT INTO demo_pull_requests (repo, issue_number, title, body, head_branch, base_branch, unified_diff, draft, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		"demo/ordergate", 1, "fix: handle TTL=0", "Fixes expiration bug", "airlock/issue-1", "main", "diff --git a/a.go b/a.go\n", 1, now,
+	)
+	if err != nil {
+		t.Fatalf("insert demo_pull_requests: %v", err)
+	}
+
+	var idxName string
+	if err := st.DB().QueryRow(
+		`SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_demo_prs_repo_issue'`,
+	).Scan(&idxName); err != nil {
+		t.Fatalf("expected idx_demo_prs_repo_issue index: %v", err)
+	}
+
+	// Re-opening must be idempotent (no duplicate column error).
+	if err := st.Close(); err != nil {
+		t.Fatalf("close before reopen: %v", err)
+	}
+	st2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("re-Open migrated db: %v", err)
+	}
+	_ = st2.Close()
 }
