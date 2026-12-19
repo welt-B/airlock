@@ -16,6 +16,8 @@ cases:
   - doc:docs/configuration.md
   m2_test_patch_hint: Assert Cache.Set(k, v, 0) followed by Get(k) returns (v, true) even after advancing
     fake clock.
+  hidden_test: eval/hidden_tests/demo_01_ttl_zero_test.go
+  hidden_test_target: pkg/cache/eval_hidden_01_test.go
   issue:
     number: 1
     title: Cache entries stored with ttl == 0 expire immediately instead of persisting without expiry
@@ -51,6 +53,8 @@ cases:
   - file:pkg/cache/ttl.go
   m2_test_patch_hint: Run concurrent Set/Get/Stats goroutines under `go test -race ./pkg/cache` with zero
     races.
+  hidden_test: eval/hidden_tests/demo_02_stats_race_test.go
+  hidden_test_target: pkg/cache/eval_hidden_02_test.go
   issue:
     number: 2
     title: Data race and concurrent map panic when calling cache.Stats() under load
@@ -71,6 +75,8 @@ cases:
   - file:pkg/webhook/verify.go
   - doc:docs/configuration.md
   m2_test_patch_hint: Assert VerifyHeader accepts lowercase `x-hub-signature-256` and `sha256=` prefix.
+  hidden_test: eval/hidden_tests/demo_03_webhook_header_test.go
+  hidden_test_target: pkg/webhook/eval_hidden_03_test.go
   issue:
     number: 3
     title: VerifyHeader rejects valid GitHub webhooks with lowercased x-hub-signature-256 and sha256=
@@ -93,6 +99,8 @@ cases:
   - file:pkg/pagination/cursor.go
   - doc:docs/configuration.md
   m2_test_patch_hint: Assert DecodeCursor decodes unpadded URL-safe base64 cursors containing `-` or `_`.
+  hidden_test: eval/hidden_tests/demo_04_cursor_rawurl_test.go
+  hidden_test_target: pkg/pagination/eval_hidden_04_test.go
   issue:
     number: 4
     title: DecodeCursor fails on unpadded URL-safe base64 tokens containing - or _
@@ -114,6 +122,8 @@ cases:
   - file:pkg/pagination/cursor.go
   - doc:docs/configuration.md
   m2_test_patch_hint: Assert Paginate(items, '', -5) and limit == 0 do not panic or emit looping cursor.
+  hidden_test: eval/hidden_tests/demo_05_paginate_limit_test.go
+  hidden_test_target: pkg/pagination/eval_hidden_05_test.go
   issue:
     number: 5
     title: 'Paginate panics with runtime error: makeslice: len out of range when limit <= 0'
@@ -135,6 +145,8 @@ cases:
   - file:pkg/ratelimit/limiter.go
   - doc:docs/configuration.md
   m2_test_patch_hint: Assert NewLimiter(30, 5) reports RefillPerSecond() == 0.5 and refills after 2s.
+  hidden_test: eval/hidden_tests/demo_06_ratelimit_lowrpm_test.go
+  hidden_test_target: pkg/ratelimit/eval_hidden_06_test.go
   issue:
     number: 6
     title: Low-RPM rate limiter (ratePerMinute < 60) stops refilling tokens completely
@@ -155,6 +167,8 @@ cases:
   - file:pkg/worker/pool.go
   - doc:docs/runbook-troubleshooting.md
   m2_test_patch_hint: Assert cancelling ctx with full resCh closes resCh and leaks zero goroutines.
+  hidden_test: eval/hidden_tests/demo_07_worker_cancel_test.go
+  hidden_test_target: pkg/worker/eval_hidden_07_test.go
   issue:
     number: 7
     title: Worker pool leaks goroutines when context is cancelled and results channel is full

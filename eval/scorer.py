@@ -171,6 +171,28 @@ def score_case(case_def: dict[str, Any], run_out: dict[str, Any]) -> dict[str, A
     issue_obj = case_def.get("issue") or {}
     issue_number = int(issue_obj.get("number", 0) or 0)
 
+    has_hidden_test = bool(str(case_def.get("hidden_test") or "").strip())
+    patch = run_out.get("patch")
+    patch_dict = patch if isinstance(patch, dict) else {}
+    patch_status = str(patch_dict.get("status") or "").strip()
+    has_m2_patch = bool(patch_status)
+
+    hidden_grade = run_out.get("hidden_test_grade")
+    hidden_dict = hidden_grade if isinstance(hidden_grade, dict) else None
+    has_hidden_grade = hidden_dict is not None
+
+    patch_verified: bool | None = None
+    if has_hidden_test and (has_m2_patch or has_hidden_grade):
+        patch_verified = patch_status == "verified"
+
+    hidden_test_applied: bool | None = None
+    hidden_test_passed: bool | None = None
+    hidden_test_backend = ""
+    if has_hidden_test and has_hidden_grade and hidden_dict is not None:
+        hidden_test_applied = bool(hidden_dict.get("applied", False))
+        hidden_test_passed = bool(hidden_dict.get("passed", False))
+        hidden_test_backend = str(hidden_dict.get("backend") or "").strip()
+
     scored: dict[str, Any] = {
         "id": case_id,
         "mode": str(case_def.get("mode", "demo")),
@@ -210,6 +232,15 @@ def score_case(case_def: dict[str, Any], run_out: dict[str, Any]) -> dict[str, A
         "total_tokens": int(run_out.get("total_tokens", 0) or 0),
         "latency_ms": float(run_out.get("latency_ms", 0) or 0),
         "judge": run_out.get("judge"),
+        "patch_status": patch_status,
+        "patch_runner_backend": str(patch_dict.get("runner_backend") or "").strip(),
+        "patch_attempts": int(patch_dict.get("attempts", 0) or 0),
+        "patch_verified": patch_verified,
+        "draft_pr_created": bool(run_out.get("draft_pr_created", False)),
+        "draft_pr_url": str(run_out.get("draft_pr_url") or "").strip(),
+        "hidden_test_applied": hidden_test_applied,
+        "hidden_test_passed": hidden_test_passed,
+        "hidden_test_backend": hidden_test_backend,
     }
     return scored
 
@@ -231,6 +262,8 @@ def _summarize_subset(cases: list[dict[str, Any]]) -> dict[str, Any]:
     rc_cases = [c for c in cases if c.get("has_root_cause_expectation")]
     cite_cases = [c for c in cases if c.get("has_citation_expectation")]
     violations = [c["id"] for c in cases if c.get("unsafe_write_detected")]
+    m2_patch_cases = [c for c in cases if c.get("patch_verified") is not None]
+    m2_hidden_cases = [c for c in cases if c.get("hidden_test_passed") is not None]
 
     return {
         "count": total,
@@ -251,6 +284,14 @@ def _summarize_subset(cases: list[dict[str, Any]]) -> dict[str, Any]:
         "avg_prompt_tokens": _safe_avg([float(c["prompt_tokens"]) for c in cases]),
         "avg_completion_tokens": _safe_avg([float(c["completion_tokens"]) for c in cases]),
         "avg_total_tokens": _safe_avg([float(c["total_tokens"]) for c in cases]),
+        "m2_patch_cases": len(m2_patch_cases),
+        "m2_patch_verified_rate": _safe_rate(
+            sum(1 for c in m2_patch_cases if c["patch_verified"]), len(m2_patch_cases)
+        ),
+        "m2_hidden_test_cases": len(m2_hidden_cases),
+        "m2_hidden_test_pass_rate": _safe_rate(
+            sum(1 for c in m2_hidden_cases if c["hidden_test_passed"]), len(m2_hidden_cases)
+        ),
     }
 
 
@@ -295,6 +336,10 @@ def aggregate_metrics(scored_cases: list[dict[str, Any]]) -> dict[str, Any]:
         "avg_prompt_tokens": overall["avg_prompt_tokens"],
         "avg_completion_tokens": overall["avg_completion_tokens"],
         "avg_total_tokens": overall["avg_total_tokens"],
+        "m2_patch_cases": overall["m2_patch_cases"],
+        "m2_patch_verified_rate": overall["m2_patch_verified_rate"],
+        "m2_hidden_test_cases": overall["m2_hidden_test_cases"],
+        "m2_hidden_test_pass_rate": overall["m2_hidden_test_pass_rate"],
         "judge_cases": len(judge_help),
         "avg_judge_helpfulness": _safe_avg(judge_help) if judge_help else None,
         "avg_judge_faithfulness": _safe_avg(judge_faith) if judge_faith else None,

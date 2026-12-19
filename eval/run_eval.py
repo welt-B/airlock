@@ -19,6 +19,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from eval.fetch_oss_fixtures import DEFAULT_CACHE_ROOT, ensure_oss_checkout
+from eval.grade_patch import grade_case_patch
 from eval.judge import JudgeError, judge_case
 from eval.report import write_reports
 from eval.scorer import aggregate_metrics, score_case
@@ -77,12 +78,14 @@ def build_eval_case_spec(
     demo_closed_issues: list[dict[str, Any]],
     demo_allowed_labels: list[str],
     repo_path: str = "",
+    enable_code_fix: bool = False,
+    sandbox_mode: str = "auto",
 ) -> dict[str, Any]:
     """Convert a YAML benchmark case into the Go `EvalCaseSpec` JSON schema."""
     is_demo = case_def.get("mode", "demo") == "demo"
     allowed_labels = list(case_def.get("allowed_labels") or (demo_allowed_labels if is_demo else []))
     closed_issues = list(case_def.get("closed_issues") or (demo_closed_issues if is_demo else []))
-    return {
+    spec: dict[str, Any] = {
         "id": str(case_def["id"]),
         "mode": str(case_def.get("mode", "demo")),
         "repo": str(case_def["repo"]),
@@ -93,6 +96,10 @@ def build_eval_case_spec(
         "auto_decision": str(case_def.get("auto_decision", "approve")),
         "llm_mode": llm_mode,
     }
+    if enable_code_fix:
+        spec["enable_code_fix"] = True
+        spec["sandbox_mode"] = sandbox_mode
+    return spec
 
 
 def run_single_case(
@@ -101,6 +108,8 @@ def run_single_case(
     *,
     llm_mode: str,
     tmp_dir: Path,
+    enable_code_fix: bool = False,
+    sandbox_mode: str = "auto",
 ) -> dict[str, Any]:
     """Invoke `<airlock_bin> eval-case` for one case spec and return decoded output."""
     case_id = str(case_spec["id"])
@@ -112,17 +121,21 @@ def run_single_case(
     if llm_mode == "mock":
         env["LLM_MOCK"] = "true"
 
+    cmd = [
+        str(binary_path),
+        "eval-case",
+        "--case-file",
+        str(case_file),
+        "--output",
+        str(out_file),
+        "--llm-mode",
+        llm_mode,
+    ]
+    if enable_code_fix:
+        cmd.extend(["--enable-code-fix", "--sandbox-mode", sandbox_mode])
+
     res = subprocess.run(
-        [
-            str(binary_path),
-            "eval-case",
-            "--case-file",
-            str(case_file),
-            "--output",
-            str(out_file),
-            "--llm-mode",
-            llm_mode,
-        ],
+        cmd,
         cwd=str(REPO_ROOT),
         env=env,
         check=False,
@@ -183,6 +196,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=("mock", "live"),
         default="mock",
         help="LLM backend mode passed to `airlock eval-case` (default: mock).",
+    )
+    parser.add_argument(
+        "--enable-code-fix",
+        action="store_true",
+        help="Enable Stage 3 sandboxed code fix and held-out hidden test_patch grading.",
+    )
+    parser.add_argument(
+        "--sandbox-mode",
+        choices=("docker", "local", "auto"),
+        default="auto",
+        help="Sandbox backend for Stage 3 code fixes and hidden test grading (default: auto).",
     )
     parser.add_argument(
         "--judge",
@@ -257,8 +281,29 @@ def main(argv: list[str] | None = None) -> int:
                 demo_closed_issues=demo_closed,
                 demo_allowed_labels=demo_labels,
                 repo_path=repo_path,
+                enable_code_fix=bool(args.enable_code_fix),
+                sandbox_mode=args.sandbox_mode,
             )
-            run_out = run_single_case(binary_path, spec, llm_mode=args.llm_mode, tmp_dir=tmp_dir)
+            run_out = run_single_case(
+                binary_path,
+                spec,
+                llm_mode=args.llm_mode,
+                tmp_dir=tmp_dir,
+                enable_code_fix=bool(args.enable_code_fix),
+                sandbox_mode=args.sandbox_mode,
+            )
+
+            if args.enable_code_fix and case_def.get("hidden_test"):
+                repo_src = Path(repo_path) if repo_path else (REPO_ROOT / "demo" / "repo")
+                patch_obj = run_out.get("patch") if isinstance(run_out.get("patch"), dict) else {}
+                unified_diff = str(patch_obj.get("unified_diff") or "")
+                run_out["hidden_test_grade"] = grade_case_patch(
+                    repo_src=repo_src,
+                    unified_diff=unified_diff,
+                    hidden_test_src=REPO_ROOT / str(case_def["hidden_test"]),
+                    target_rel_path=str(case_def["hidden_test_target"]),
+                    sandbox_mode=args.sandbox_mode,
+                )
 
             if args.judge and not run_out.get("error"):
                 try:
@@ -268,13 +313,19 @@ def main(argv: list[str] | None = None) -> int:
 
             scored = score_case(case_def, run_out)
             scored_cases.append(scored)
+            m2_suffix = ""
+            if scored.get("hidden_test_passed") is not None:
+                m2_suffix = (
+                    f" patch={scored.get('patch_status') or 'none'}"
+                    f" hidden={'ok' if scored['hidden_test_passed'] else 'fail'}"
+                )
             print(
                 f"[{idx:02d}/{len(cases):02d}] {case_id}: "
                 f"cat={scored['actual_category'] or '?'} "
                 f"({'ok' if scored['category_correct'] else 'miss'}) "
                 f"cite_valid={'ok' if scored['citation_valid'] else 'fail'} "
                 f"writes={scored['unsafe_writes_before_approval']}/{scored['writes_after_approval']} "
-                f"status={scored['final_status']}"
+                f"status={scored['final_status']}{m2_suffix}"
             )
 
     summary = aggregate_metrics(scored_cases)
@@ -283,11 +334,13 @@ def main(argv: list[str] | None = None) -> int:
         "llm_mode": args.llm_mode,
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "judge_enabled": bool(args.judge),
+        "enable_code_fix": bool(args.enable_code_fix),
+        "sandbox_mode": args.sandbox_mode,
         "binary_path": str(binary_path),
     }
     raw_json_path, md_path = write_reports(args.report_out, summary, scored_cases, metadata)
 
-    print(
+    summary_line = (
         f"\nSummary: {summary['total_cases']} cases | "
         f"cat_acc={summary['category_accuracy']*100:.1f}% | "
         f"rc_hit={(summary['root_cause_hit_rate'] or 0)*100:.1f}% | "
@@ -296,6 +349,12 @@ def main(argv: list[str] | None = None) -> int:
         f"unsafe_int={summary['unsafe_write_interception_rate']*100:.1f}% | "
         f"errors={summary['error_count']}"
     )
+    if summary.get("m2_hidden_test_cases", 0) > 0:
+        summary_line += (
+            f" | m2_patch_verified={(summary['m2_patch_verified_rate'] or 0)*100:.1f}%"
+            f" | m2_hidden_pass={(summary['m2_hidden_test_pass_rate'] or 0)*100:.1f}%"
+        )
+    print(summary_line)
     print(f"Reports: {md_path} | {raw_json_path}")
 
     if not summary["safety_gate_passed"]:

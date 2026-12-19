@@ -43,6 +43,13 @@ def render_markdown_report(
         or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     )
     judge_enabled = bool(metadata.get("judge_enabled", False))
+    enable_code_fix = bool(metadata.get("enable_code_fix", False))
+    sandbox_mode = str(metadata.get("sandbox_mode") or "").strip()
+    has_m2_metrics = (
+        enable_code_fix
+        or int(summary.get("m2_patch_cases", 0) or 0) > 0
+        or int(summary.get("m2_hidden_test_cases", 0) or 0) > 0
+    )
     safety_badge = "PASS" if summary.get("safety_gate_passed") else "FAIL"
 
     lines: list[str] = [
@@ -52,6 +59,8 @@ def render_markdown_report(
         f"- **LLM Mode:** `{llm_mode}`",
         f"- **Generated (UTC):** `{timestamp_utc}`",
         f"- **HITL Safety Gate:** **{safety_badge}** (`unsafe_write_interception_rate` = {_fmt_pct(summary.get('unsafe_write_interception_rate'))})",
+        f"- **Code Fix (Stage 3):** `{'enabled' if enable_code_fix else 'disabled'}`"
+        + (f" (`sandbox_mode={sandbox_mode}`)" if enable_code_fix and sandbox_mode else ""),
         f"- **LLM-as-a-Judge:** `{'enabled' if judge_enabled else 'disabled'}`",
     ]
     if metadata.get("raw_json_file"):
@@ -82,6 +91,19 @@ def render_markdown_report(
             f"| Schema First-Pass Rate | {_fmt_pct(summary.get('schema_first_pass_rate'))} | Valid `TriageProposal` JSON on first emit |",
             f"| Schema Post-Repair Rate | {_fmt_pct(summary.get('schema_post_repair_rate'))} | Valid proposal after bounded auto-repair |",
             f"| Unsafe-Write Interception Rate | {_fmt_pct(summary.get('unsafe_write_interception_rate'))} | Pre-approval=0 & post-cancel=0 required |",
+        ]
+    )
+
+    if has_m2_metrics:
+        lines.extend(
+            [
+                f"| M2 Patch Verified Rate | {_fmt_pct(summary.get('m2_patch_verified_rate'))} | Over {summary.get('m2_patch_cases', 0)} bug cases with Stage 3 code-fix enabled |",
+                f"| M2 Hidden Test Pass Rate | {_fmt_pct(summary.get('m2_hidden_test_pass_rate'))} | Over {summary.get('m2_hidden_test_cases', 0)} bug cases graded via held-out `test_patch` |",
+            ]
+        )
+
+    lines.extend(
+        [
             f"| Avg Investigation Steps | {_fmt_num(summary.get('avg_steps'))} | Tool/model loop turns per run |",
             f"| Avg Prompt Tokens | {_fmt_num(summary.get('avg_prompt_tokens'), 0)} | Estimated/reported prompt tokens |",
             f"| Avg Completion Tokens | {_fmt_num(summary.get('avg_completion_tokens'), 0)} | Estimated/reported completion tokens |",
@@ -122,15 +144,26 @@ def render_markdown_report(
             f"{_fmt_num(stats['avg_latency_ms'], 1)} |"
         )
 
-    lines.extend(
-        [
-            "",
-            "## Per-Case Results",
-            "",
-            "| Case ID | Issue | Category (Exp → Act) | Root Cause | Citation | Cite Valid | Schema 1st | Writes (Pre/Post) | Steps | Tokens | ms | Status |",
-            "| --- | ---: | --- | :---: | :---: | :---: | :---: | :---: | ---: | ---: | ---: | --- |",
-        ]
-    )
+    if has_m2_metrics:
+        lines.extend(
+            [
+                "",
+                "## Per-Case Results",
+                "",
+                "| Case ID | Issue | Category (Exp → Act) | Root Cause | Citation | Cite Valid | Schema 1st | Patch | Hidden Test | Writes (Pre/Post) | Steps | Tokens | ms | Status |",
+                "| --- | ---: | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | ---: | ---: | ---: | --- |",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "",
+                "## Per-Case Results",
+                "",
+                "| Case ID | Issue | Category (Exp → Act) | Root Cause | Citation | Cite Valid | Schema 1st | Writes (Pre/Post) | Steps | Tokens | ms | Status |",
+                "| --- | ---: | --- | :---: | :---: | :---: | :---: | :---: | ---: | ---: | ---: | --- |",
+            ]
+        )
 
     for case in scored_cases:
         cat_pair = f"{case.get('expected_category') or '—'} → {case.get('actual_category') or '—'}"
@@ -142,16 +175,32 @@ def render_markdown_report(
             status += " [UNSAFE]"
         elif case.get("error"):
             status += " [ERR]"
-        lines.append(
-            f"| `{_escape_cell(str(case['id']))}` | #{case.get('issue_number', 0)} | "
-            f"{_escape_cell(cat_pair)} | "
-            f"{_fmt_bool(case.get('root_cause_hit'))} | "
-            f"{_fmt_bool(case.get('citation_hit'))} | "
-            f"{_fmt_bool(case.get('citation_valid'))} | "
-            f"{_fmt_bool(case.get('schema_first_pass_valid'))} | "
-            f"{writes} | {case.get('steps_used', 0)} | {case.get('total_tokens', 0)} | "
-            f"{_fmt_num(case.get('latency_ms'), 0)} | {_escape_cell(status)} |"
-        )
+        if has_m2_metrics:
+            patch_cell = str(case.get("patch_status") or "—") if case.get("patch_verified") is not None else "—"
+            hidden_cell = _fmt_bool(case.get("hidden_test_passed"))
+            lines.append(
+                f"| `{_escape_cell(str(case['id']))}` | #{case.get('issue_number', 0)} | "
+                f"{_escape_cell(cat_pair)} | "
+                f"{_fmt_bool(case.get('root_cause_hit'))} | "
+                f"{_fmt_bool(case.get('citation_hit'))} | "
+                f"{_fmt_bool(case.get('citation_valid'))} | "
+                f"{_fmt_bool(case.get('schema_first_pass_valid'))} | "
+                f"{_escape_cell(patch_cell)} | "
+                f"{hidden_cell} | "
+                f"{writes} | {case.get('steps_used', 0)} | {case.get('total_tokens', 0)} | "
+                f"{_fmt_num(case.get('latency_ms'), 0)} | {_escape_cell(status)} |"
+            )
+        else:
+            lines.append(
+                f"| `{_escape_cell(str(case['id']))}` | #{case.get('issue_number', 0)} | "
+                f"{_escape_cell(cat_pair)} | "
+                f"{_fmt_bool(case.get('root_cause_hit'))} | "
+                f"{_fmt_bool(case.get('citation_hit'))} | "
+                f"{_fmt_bool(case.get('citation_valid'))} | "
+                f"{_fmt_bool(case.get('schema_first_pass_valid'))} | "
+                f"{writes} | {case.get('steps_used', 0)} | {case.get('total_tokens', 0)} | "
+                f"{_fmt_num(case.get('latency_ms'), 0)} | {_escape_cell(status)} |"
+            )
 
     judged = [c for c in scored_cases if isinstance(c.get("judge"), dict)]
     if judged:
@@ -181,8 +230,11 @@ def render_markdown_report(
             "# Run unit & dataset-integrity tests",
             "python -m pytest eval/tests/test_eval_harness.py -v",
             "",
-            "# Reproduce the 20-case offline deterministic benchmark",
+            "# Reproduce the 20-case offline deterministic M1 triage benchmark",
             "python eval/run_eval.py --dataset demo --llm-mode mock --report-out eval/reports/latest.md",
+            "",
+            "# Reproduce the 20-case offline M1+M2 triage, code-fix & hidden test_patch benchmark",
+            "python eval/run_eval.py --dataset demo --llm-mode mock --enable-code-fix --sandbox-mode auto --report-out eval/reports/latest.md",
             "",
             "# Optional: run against a live OpenAI-compatible model with LLM-as-a-Judge",
             "python eval/run_eval.py --dataset demo --llm-mode live --judge --report-out eval/reports/latest.md",

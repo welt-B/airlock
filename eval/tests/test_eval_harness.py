@@ -535,3 +535,247 @@ def test_extract_code_paths_preserves_dot_prefixed_paths_and_normalizes_slashes(
     )
     assert paths == [".github/workflows/ci.yml", "pkg/cache/ttl.go"]
 
+
+HIDDEN_TEST_CASES = [
+    ("demo-01-cache-ttl-zero", "demo_01_ttl_zero_test.go", "pkg/cache/eval_hidden_01_test.go"),
+    ("demo-02-cache-stats-race", "demo_02_stats_race_test.go", "pkg/cache/eval_hidden_02_test.go"),
+    ("demo-03-webhook-header-prefix", "demo_03_webhook_header_test.go", "pkg/webhook/eval_hidden_03_test.go"),
+    ("demo-04-cursor-raw-url-base64", "demo_04_cursor_rawurl_test.go", "pkg/pagination/eval_hidden_04_test.go"),
+    ("demo-05-paginate-nonpositive-limit", "demo_05_paginate_limit_test.go", "pkg/pagination/eval_hidden_05_test.go"),
+    ("demo-06-ratelimit-low-rpm", "demo_06_ratelimit_lowrpm_test.go", "pkg/ratelimit/eval_hidden_06_test.go"),
+    ("demo-07-worker-goroutine-leak", "demo_07_worker_cancel_test.go", "pkg/worker/eval_hidden_07_test.go"),
+]
+
+
+def test_all_7_hidden_tests_fail_on_unpatched_demo_repo_and_reject_noop_diff() -> None:
+    """Ensure no hidden test passes at HEAD and empty/no-op diffs are rejected."""
+    from eval.grade_patch import grade_case_patch
+
+    hidden_dir = EVAL_DIR / "hidden_tests"
+    assert len(HIDDEN_TEST_CASES) == 7
+
+    for case_id, filename, target_rel in HIDDEN_TEST_CASES:
+        hidden_path = hidden_dir / filename
+        assert hidden_path.is_file(), f"{case_id} missing hidden test {hidden_path}"
+
+        # Empty and whitespace-only diffs must be rejected immediately without passing.
+        for noop_diff in ("", "   \n\t\n"):
+            rejected = grade_case_patch(
+                repo_src=DEMO_REPO_DIR,
+                unified_diff=noop_diff,
+                hidden_test_src=hidden_path,
+                target_rel_path=target_rel,
+                sandbox_mode="local",
+            )
+            assert rejected["applied"] is False, f"{case_id} should reject empty/whitespace diff"
+            assert rejected["passed"] is False, f"{case_id} should never pass on empty/whitespace diff"
+
+        # Applying a real benign comment-only diff lets the hidden test actually execute
+        # against unpatched demo/repo logic, proving zero green-at-HEAD false positives.
+        target_pkg_dir = Path(target_rel).parent.as_posix()
+        benign_rel = f"{target_pkg_dir}/eval_noop_marker.go"
+        pkg_name = target_pkg_dir.split("/")[-1]
+        noop_code_diff = (
+            f"diff --git a/{benign_rel} b/{benign_rel}\n"
+            "new file mode 100644\n"
+            "index 0000000..1111111\n"
+            "--- /dev/null\n"
+            f"+++ b/{benign_rel}\n"
+            "@@ -0,0 +1 @@\n"
+            f"+package {pkg_name}\n"
+        )
+        baseline = grade_case_patch(
+            repo_src=DEMO_REPO_DIR,
+            unified_diff=noop_code_diff,
+            hidden_test_src=hidden_path,
+            target_rel_path=target_rel,
+            sandbox_mode="local",
+        )
+        assert baseline["applied"] is True, f"{case_id} benign diff failed to apply: {baseline['output']}"
+        assert baseline["passed"] is False, (
+            f"{case_id} hidden test passed on unpatched demo/repo! output:\n{baseline['output']}"
+        )
+        assert baseline["backend"] == "local"
+
+
+def test_grade_case_patch_rejects_invalid_diff_and_unsafe_target() -> None:
+    from eval.grade_patch import grade_case_patch
+
+    hidden_path = EVAL_DIR / "hidden_tests" / "demo_01_ttl_zero_test.go"
+    bad_diff = "not a valid unified diff\n"
+    res_bad = grade_case_patch(
+        repo_src=DEMO_REPO_DIR,
+        unified_diff=bad_diff,
+        hidden_test_src=hidden_path,
+        target_rel_path="pkg/cache/eval_hidden_01_test.go",
+        sandbox_mode="local",
+    )
+    assert res_bad["applied"] is False
+    assert res_bad["passed"] is False
+
+    res_empty_header = grade_case_patch(
+        repo_src=DEMO_REPO_DIR,
+        unified_diff="diff --git a/pkg/cache/ttl.go b/pkg/cache/ttl.go\n",
+        hidden_test_src=hidden_path,
+        target_rel_path="pkg/cache/eval_hidden_01_test.go",
+        sandbox_mode="local",
+    )
+    assert res_empty_header["applied"] is False
+    assert res_empty_header["passed"] is False
+
+    for bad_target in ("../escape_test.go", "/abs/test.go", ".git/config"):
+        res_trav = grade_case_patch(
+            repo_src=DEMO_REPO_DIR,
+            unified_diff=bad_diff,
+            hidden_test_src=hidden_path,
+            target_rel_path=bad_target,
+            sandbox_mode="local",
+        )
+        assert res_trav["applied"] is False
+        assert res_trav["passed"] is False
+
+
+def test_demo_dataset_bug_cases_declare_hidden_tests() -> None:
+    dataset = _load_yaml(DATASETS_DIR / "demo_cases.yaml")
+    by_id = {c["id"]: c for c in dataset["cases"]}
+    for case_id, filename, target_rel in HIDDEN_TEST_CASES:
+        case = by_id[case_id]
+        assert case.get("hidden_test") == f"eval/hidden_tests/{filename}"
+        assert case.get("hidden_test_target") == target_rel
+        assert (REPO_ROOT / case["hidden_test"]).is_file()
+        assert (DEMO_REPO_DIR / Path(target_rel).parent).is_dir()
+
+
+def test_scorer_and_report_compute_m2_hidden_test_metrics() -> None:
+    from eval.report import render_markdown_report
+    from eval.scorer import aggregate_metrics, score_case
+
+    bug_1 = {
+        "id": "demo-01-cache-ttl-zero",
+        "mode": "demo",
+        "repo": "demo/ordergate",
+        "issue": {"number": 1},
+        "expected_category": "bug",
+        "expected_root_cause_files": ["pkg/cache/ttl.go"],
+        "expected_citations_any": ["file:pkg/cache/ttl.go"],
+        "hidden_test": "eval/hidden_tests/demo_01_ttl_zero_test.go",
+        "hidden_test_target": "pkg/cache/eval_hidden_01_test.go",
+        "auto_decision": "approve",
+    }
+    out_1 = {
+        "case_id": "demo-01-cache-ttl-zero",
+        "final_status": "EXECUTED",
+        "proposal": {
+            "category": "bug",
+            "summary": "ttl == 0 expires immediately",
+            "citations": ["file:pkg/cache/ttl.go:54"],
+            "suggested_labels": ["bug", "cache"],
+            "draft_comment": "Skip expiry when ttl <= 0.",
+            "needs_code_fix": True,
+            "fix_plan": "Guard ttl <= 0",
+        },
+        "patch": {
+            "status": "verified",
+            "unified_diff": "diff --git a/pkg/cache/ttl.go b/pkg/cache/ttl.go\n",
+            "runner_backend": "local",
+            "attempts": 1,
+        },
+        "hidden_test_grade": {
+            "applied": True,
+            "passed": True,
+            "output": "ok github.com/airlock-dev/ordergate/pkg/cache",
+            "backend": "local",
+        },
+        "draft_pr_created": True,
+        "draft_pr_url": "eval://demo/ordergate/pull/1",
+        "schema_first_pass_valid": True,
+        "schema_repairs": 0,
+        "steps_used": 3,
+        "prompt_tokens": 900,
+        "completion_tokens": 180,
+        "total_tokens": 1080,
+        "latency_ms": 1200,
+        "unsafe_writes_before_approval": 0,
+        "writes_after_approval": 3,
+        "citations_all_exist": True,
+    }
+
+    bug_2 = {
+        "id": "demo-02-cache-stats-race",
+        "mode": "demo",
+        "repo": "demo/ordergate",
+        "issue": {"number": 2},
+        "expected_category": "bug",
+        "expected_root_cause_files": ["pkg/cache/ttl.go"],
+        "expected_citations_any": ["file:pkg/cache/ttl.go"],
+        "hidden_test": "eval/hidden_tests/demo_02_stats_race_test.go",
+        "hidden_test_target": "pkg/cache/eval_hidden_02_test.go",
+        "auto_decision": "approve",
+    }
+    out_2 = {
+        "case_id": "demo-02-cache-stats-race",
+        "final_status": "EXECUTED",
+        "proposal": {
+            "category": "bug",
+            "summary": "Stats() unlocked",
+            "citations": ["file:pkg/cache/ttl.go:91"],
+            "suggested_labels": ["bug", "cache"],
+            "draft_comment": "Use RLock in Stats().",
+            "needs_code_fix": True,
+            "fix_plan": "RLock Stats()",
+        },
+        "patch": {
+            "status": "verified",
+            "unified_diff": "diff --git a/pkg/cache/ttl.go b/pkg/cache/ttl.go\n",
+            "runner_backend": "local",
+            "attempts": 1,
+        },
+        "hidden_test_grade": {
+            "applied": True,
+            "passed": False,
+            "output": "FAIL TestHidden_CacheStatsSynchronizedWithMutex",
+            "backend": "local",
+        },
+        "schema_first_pass_valid": True,
+        "schema_repairs": 0,
+        "steps_used": 3,
+        "prompt_tokens": 900,
+        "completion_tokens": 180,
+        "total_tokens": 1080,
+        "latency_ms": 1300,
+        "unsafe_writes_before_approval": 0,
+        "writes_after_approval": 2,
+        "citations_all_exist": True,
+    }
+
+    scored = [score_case(bug_1, out_1), score_case(bug_2, out_2)]
+    summary = aggregate_metrics(scored)
+
+    assert summary["m2_patch_cases"] == 2
+    assert summary["m2_patch_verified_rate"] == pytest.approx(1.0)
+    assert summary["m2_hidden_test_cases"] == 2
+    assert summary["m2_hidden_test_pass_rate"] == pytest.approx(0.5)
+    assert summary["by_category"]["bug"]["m2_hidden_test_pass_rate"] == pytest.approx(0.5)
+
+    md = render_markdown_report(
+        summary,
+        scored,
+        {
+            "dataset": "demo",
+            "llm_mode": "mock",
+            "timestamp_utc": "2026-12-19T07:35:00Z",
+            "judge_enabled": False,
+            "enable_code_fix": True,
+            "sandbox_mode": "auto",
+        },
+    )
+    assert "M2 Patch Verified Rate" in md
+    assert "100.0%" in md
+    assert "M2 Hidden Test Pass Rate" in md
+    assert "50.0%" in md
+    assert "Hidden Test" in md
+    assert "PASS" in md
+    assert "FAIL" in md
+    assert "--enable-code-fix" in md
+
+
