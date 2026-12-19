@@ -674,6 +674,43 @@ func TestDockerRunner_BuildsHardenedArgsAndKillsContainerOnTimeout(t *testing.T)
 		}
 	})
 
+	t.Run("retries_once_and_cleans_up_on_transient_docker_pipe_eof", func(t *testing.T) {
+		var calls [][]string
+		runCount := 0
+		runner := NewDockerRunner(DockerRunnerConfig{Timeout: 5 * time.Second})
+		runner.execFn = func(_ context.Context, name string, args ...string) ([]byte, int, error) {
+			calls = append(calls, append([]string{name}, args...))
+			if len(args) > 0 && args[0] == "run" {
+				runCount++
+				if runCount == 1 {
+					return []byte(`docker: error during connect: Post "http://%2F%2F.%2Fpipe%2FdockerDesktopLinuxEngine/v1.47/containers/create": EOF.`), 125, errors.New("exit status 125")
+				}
+				return []byte("ok  \texample.com/demo/pkg/cache\t0.02s\n"), 0, nil
+			}
+			return []byte("removed"), 0, nil
+		}
+
+		res, err := runner.RunTests(context.Background(), wsDir, "./pkg/cache")
+		if err != nil {
+			t.Fatalf("expected nil error after transient EOF retry, got %v", err)
+		}
+		if !res.Passed || res.ExitCode != 0 {
+			t.Fatalf("expected passing result on retry, got %+v", res)
+		}
+		if len(calls) != 3 {
+			t.Fatalf("expected 3 calls (run -> rm -f -> run), got %d: %v", len(calls), calls)
+		}
+		firstName := calls[0][4]
+		secondName := calls[2][4]
+		if firstName == secondName {
+			t.Fatalf("expected fresh container name on retry, got identical %q", firstName)
+		}
+		wantRm := []string{"docker", "rm", "-f", firstName}
+		if !reflect.DeepEqual(calls[1], wantRm) {
+			t.Fatalf("expected orphan cleanup %v, got %v", wantRm, calls[1])
+		}
+	})
+
 	t.Run("caps_output_to_32kib_utf8_safe", func(t *testing.T) {
 		headMarker := "HEAD-START-MARKER\n"
 		tailMarker := "\nTAIL-END-MARKER"

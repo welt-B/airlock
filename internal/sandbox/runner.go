@@ -140,45 +140,14 @@ func (r *DockerRunner) RunTests(ctx context.Context, workspaceDir string, packag
 		return nil, err
 	}
 
-	containerName, err := generateContainerName()
-	if err != nil {
-		return nil, err
-	}
-
-	args := []string{
-		"run",
-		"--rm",
-		"--name", containerName,
-		"--network=none",
-		"--cpus=" + r.cfg.CPUs,
-		"--memory=" + r.cfg.Memory,
-		"--pids-limit=" + strconv.Itoa(r.cfg.PIDsLimit),
-		"--read-only",
-		"--tmpfs", "/tmp:rw,exec,size=256m",
-		"--tmpfs", "/gocache:rw,size=256m",
-		"--user", "65532:65532",
-		"-e", "HOME=/tmp",
-		"-e", "GOCACHE=/gocache",
-		"-e", "GOTOOLCHAIN=local",
-		"-e", "CGO_ENABLED=0",
-		"-v", absWorkspace + ":/workspace:rw",
-	}
+	var absModCache string
 	if r.cfg.GoModCacheDir != "" {
-		absModCache, err := filepath.Abs(r.cfg.GoModCacheDir)
+		var err error
+		absModCache, err = filepath.Abs(r.cfg.GoModCacheDir)
 		if err != nil {
 			return nil, fmt.Errorf("sandbox: resolve GoModCacheDir %q: %w", r.cfg.GoModCacheDir, err)
 		}
-		args = append(args,
-			"-v", absModCache+":/gomodcache:ro",
-			"-e", "GOMODCACHE=/gomodcache",
-		)
 	}
-	args = append(args,
-		"-w", "/workspace",
-		r.cfg.Image,
-		"go", "test", "-count=1",
-	)
-	args = append(args, pkgs...)
 
 	execFn := r.execFn
 	if execFn == nil {
@@ -188,19 +157,90 @@ func (r *DockerRunner) RunTests(ctx context.Context, workspaceDir string, packag
 	runCtx, cancel := context.WithTimeout(ctx, r.cfg.Timeout)
 	defer cancel()
 
-	start := time.Now()
-	out, exitCode, runErr := execFn(runCtx, "docker", args...)
-	durationMs := time.Since(start).Milliseconds()
-
-	timedOut := errors.Is(runCtx.Err(), context.DeadlineExceeded) || errors.Is(runErr, context.DeadlineExceeded)
-	canceled := errors.Is(runCtx.Err(), context.Canceled) || errors.Is(runErr, context.Canceled)
-
-	if timedOut || canceled {
-		// Force-remove using a fresh bounded context so hung containers are never orphaned.
+	forceRemoveContainer := func(name string) {
 		killCtx, killCancel := context.WithTimeout(context.Background(), dockerKillTimeout)
-		_, _, _ = execFn(killCtx, "docker", "rm", "-f", containerName)
+		_, _, _ = execFn(killCtx, "docker", "rm", "-f", name)
 		killCancel()
 	}
+
+	start := time.Now()
+	var (
+		out      []byte
+		exitCode int
+		runErr   error
+		timedOut bool
+		canceled bool
+	)
+
+	// Retry once on transient Docker Desktop Windows named-pipe disconnects
+	// (`error during connect: ... EOF`) that can leave a `Created` container
+	// behind without firing `--rm`.
+	for attempt := 0; attempt < 2; attempt++ {
+		containerName, err := generateContainerName()
+		if err != nil {
+			return nil, err
+		}
+
+		args := []string{
+			"run",
+			"--rm",
+			"--name", containerName,
+			"--network=none",
+			"--cpus=" + r.cfg.CPUs,
+			"--memory=" + r.cfg.Memory,
+			"--pids-limit=" + strconv.Itoa(r.cfg.PIDsLimit),
+			"--read-only",
+			"--tmpfs", "/tmp:rw,exec,size=256m",
+			"--tmpfs", "/gocache:rw,size=256m",
+			"--user", "65532:65532",
+			"-e", "HOME=/tmp",
+			"-e", "GOCACHE=/gocache",
+			"-e", "GOTOOLCHAIN=local",
+			"-e", "CGO_ENABLED=0",
+			"-v", absWorkspace + ":/workspace:rw",
+		}
+		if absModCache != "" {
+			args = append(args,
+				"-v", absModCache+":/gomodcache:ro",
+				"-e", "GOMODCACHE=/gomodcache",
+			)
+		}
+		args = append(args,
+			"-w", "/workspace",
+			r.cfg.Image,
+			"go", "test", "-count=1",
+		)
+		args = append(args, pkgs...)
+
+		out, exitCode, runErr = execFn(runCtx, "docker", args...)
+		timedOut = errors.Is(runCtx.Err(), context.DeadlineExceeded) || errors.Is(runErr, context.DeadlineExceeded)
+		canceled = errors.Is(runCtx.Err(), context.Canceled) || errors.Is(runErr, context.Canceled)
+
+		if timedOut || canceled {
+			// Force-remove using a fresh bounded context so hung containers are never orphaned.
+			forceRemoveContainer(containerName)
+			break
+		}
+		if runErr != nil && isTransientDockerPipeEOF(string(out)) {
+			// Clean up any container that reached `Created` before the daemon pipe dropped.
+			forceRemoveContainer(containerName)
+			if attempt == 0 && runCtx.Err() == nil {
+				timer := time.NewTimer(250 * time.Millisecond)
+				select {
+				case <-runCtx.Done():
+					timer.Stop()
+					timedOut = errors.Is(runCtx.Err(), context.DeadlineExceeded)
+					canceled = errors.Is(runCtx.Err(), context.Canceled)
+					runErr = runCtx.Err()
+				case <-timer.C:
+					continue
+				}
+			}
+			break
+		}
+		break
+	}
+	durationMs := time.Since(start).Milliseconds()
 
 	if timedOut && exitCode == 0 {
 		exitCode = -1
@@ -414,6 +454,11 @@ func validateDockerFlagValue(field, raw string) error {
 		return fmt.Errorf("sandbox: docker %s %q must not contain whitespace or NUL", field, raw)
 	}
 	return nil
+}
+
+func isTransientDockerPipeEOF(output string) bool {
+	return strings.Contains(strings.ToLower(output), "error during connect") &&
+		strings.Contains(output, "EOF")
 }
 
 func generateContainerName() (string, error) {

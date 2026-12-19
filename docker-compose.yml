@@ -1,12 +1,12 @@
 services:
   temporal:
     image: temporalio/temporal:latest
-    command: server start-dev --ip 0.0.0.0 --ui-ip 0.0.0.0 --db-filename /data/temporal.db
+    command: server start-dev --ip 0.0.0.0 --ui-ip 0.0.0.0 --db-filename /home/temporal/temporal.db
     ports:
       - "7233:7233"
       - "8233:8233"
     volumes:
-      - temporal_data:/data
+      - temporal_data:/home/temporal
     restart: unless-stopped
 
 volumes:

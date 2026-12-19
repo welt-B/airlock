@@ -19,6 +19,7 @@ import signal
 import stat
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,7 @@ DEFAULT_DOCKER_IMAGE = "golang:1.26-alpine"
 DEFAULT_TIMEOUT_SECONDS = 60
 DOCKER_PROBE_TIMEOUT_SECONDS = 2
 DOCKER_KILL_TIMEOUT_SECONDS = 5
+DOCKER_PIPE_RETRY_BACKOFF_SECONDS = 0.25
 POST_KILL_TIMEOUT_SECONDS = 5
 MAX_OUTPUT_BYTES = 32 * 1024
 
@@ -271,75 +273,96 @@ def _run_local_go_test(work_dir: Path, cache_root: Path, timeout_seconds: int) -
         return False, _truncate_output(f"go test timed out after {timeout_seconds}s\n{text}")
 
 
-def _run_docker_go_test(work_dir: Path, docker_image: str, timeout_seconds: int) -> tuple[bool, str]:
-    container_name = f"airlock-grade-{secrets.token_hex(6)}"
-    cmd = [
-        "docker",
-        "run",
-        "--rm",
-        "--name",
-        container_name,
-        "--network=none",
-        "--cpus=1",
-        "--memory=512m",
-        "--pids-limit=128",
-        "--read-only",
-        "--tmpfs",
-        "/tmp:rw,exec,size=256m",
-        "--tmpfs",
-        "/gocache:rw,size=256m",
-        "--user",
-        "65532:65532",
-        "-e",
-        "HOME=/tmp",
-        "-e",
-        "GOCACHE=/gocache",
-        "-e",
-        "GOTOOLCHAIN=local",
-        "-e",
-        "CGO_ENABLED=0",
-        "-v",
-        f"{work_dir.resolve()}:/workspace:rw",
-        "-w",
-        "/workspace",
-        docker_image,
-        "go",
-        "test",
-        "-count=1",
-        "./...",
-    ]
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-    except (FileNotFoundError, OSError) as exc:
-        return False, f"failed to start docker grading container: {exc}"
+def _is_transient_docker_pipe_eof(output: str) -> bool:
+    """Detect transient Docker Desktop named-pipe EOF errors during container creation."""
+    return "error during connect" in output.lower() and "EOF" in output
 
+
+def _force_remove_docker_container(container_name: str) -> None:
     try:
-        output, _ = proc.communicate(timeout=timeout_seconds)
-        return proc.returncode == 0, _truncate_output(output or "")
-    except subprocess.TimeoutExpired as exc:
+        subprocess.run(
+            ["docker", "rm", "-f", container_name],
+            check=False,
+            capture_output=True,
+            timeout=DOCKER_KILL_TIMEOUT_SECONDS,
+        )
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def _run_docker_go_test(work_dir: Path, docker_image: str, timeout_seconds: int) -> tuple[bool, str]:
+    last_output = ""
+    for attempt in range(2):
+        container_name = f"airlock-grade-{secrets.token_hex(6)}"
+        cmd = [
+            "docker",
+            "run",
+            "--rm",
+            "--name",
+            container_name,
+            "--network=none",
+            "--cpus=1",
+            "--memory=512m",
+            "--pids-limit=128",
+            "--read-only",
+            "--tmpfs",
+            "/tmp:rw,exec,size=256m",
+            "--tmpfs",
+            "/gocache:rw,size=256m",
+            "--user",
+            "65532:65532",
+            "-e",
+            "HOME=/tmp",
+            "-e",
+            "GOCACHE=/gocache",
+            "-e",
+            "GOTOOLCHAIN=local",
+            "-e",
+            "CGO_ENABLED=0",
+            "-v",
+            f"{work_dir.resolve()}:/workspace:rw",
+            "-w",
+            "/workspace",
+            docker_image,
+            "go",
+            "test",
+            "-count=1",
+            "./...",
+        ]
         try:
-            subprocess.run(
-                ["docker", "rm", "-f", container_name],
-                check=False,
-                capture_output=True,
-                timeout=DOCKER_KILL_TIMEOUT_SECONDS,
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
             )
-        except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
-            pass
+        except (FileNotFoundError, OSError) as exc:
+            return False, f"failed to start docker grading container: {exc}"
+
         try:
-            proc.kill()
-        except OSError:
-            pass
-        partial = _drain_after_kill(proc)
-        text = (exc.output or "") + partial
-        return False, _truncate_output(f"docker go test timed out after {timeout_seconds}s\n{text}")
+            output, _ = proc.communicate(timeout=timeout_seconds)
+            text = output or ""
+            if proc.returncode == 0:
+                return True, _truncate_output(text)
+            last_output = text
+            if _is_transient_docker_pipe_eof(text):
+                _force_remove_docker_container(container_name)
+                if attempt == 0:
+                    time.sleep(DOCKER_PIPE_RETRY_BACKOFF_SECONDS)
+                    continue
+            return False, _truncate_output(text)
+        except subprocess.TimeoutExpired as exc:
+            _force_remove_docker_container(container_name)
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            partial = _drain_after_kill(proc)
+            text = (exc.output or "") + partial
+            return False, _truncate_output(f"docker go test timed out after {timeout_seconds}s\n{text}")
+    return False, _truncate_output(last_output)
 
 
 def grade_case_patch(

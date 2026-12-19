@@ -1033,4 +1033,52 @@ def test_grade_case_patch_strips_whitespace_only_docker_image_env(
     assert seen_images == [grade_patch.DEFAULT_DOCKER_IMAGE]
 
 
+def test_run_docker_go_test_retries_and_cleans_up_on_pipe_eof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from eval import grade_patch
+
+    popen_cmds: list[list[str]] = []
+    rm_cmds: list[list[str]] = []
+    sleep_calls: list[float] = []
+
+    class FlakyDockerPopen:
+        def __init__(self, cmd: list[str], **_kwargs: Any) -> None:
+            popen_cmds.append(list(cmd))
+            self.attempt = len(popen_cmds)
+            self.returncode = 125 if self.attempt == 1 else 0
+            self.stdout = None
+            self.stderr = None
+
+        def communicate(self, timeout: float | None = None) -> tuple[str, str | None]:
+            if self.attempt == 1:
+                return (
+                    'docker: error during connect: Post "http://%2F%2F.%2Fpipe%2FdockerDesktopLinuxEngine/v1.47/containers/create": EOF.\n',
+                    None,
+                )
+            return ("ok  \tgithub.com/airlock-dev/ordergate/pkg/cache\t0.02s\n", None)
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        rm_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(grade_patch.subprocess, "Popen", FlakyDockerPopen)
+    monkeypatch.setattr(grade_patch.subprocess, "run", fake_run)
+    monkeypatch.setattr(grade_patch.time, "sleep", lambda s: sleep_calls.append(s))
+
+    passed, output = grade_patch._run_docker_go_test(
+        tmp_path / "ws", "golang:1.26-alpine", timeout_seconds=10
+    )
+    assert passed is True
+    assert "pkg/cache" in output
+    assert len(popen_cmds) == 2
+    first_name = popen_cmds[0][popen_cmds[0].index("--name") + 1]
+    second_name = popen_cmds[1][popen_cmds[1].index("--name") + 1]
+    assert first_name != second_name
+    assert rm_cmds == [["docker", "rm", "-f", first_name]]
+    assert sleep_calls == [grade_patch.DOCKER_PIPE_RETRY_BACKOFF_SECONDS]
+
+
 
