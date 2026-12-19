@@ -57,7 +57,9 @@ def _remove_tree(path: Path) -> None:
         return
 
     def _on_exc(func: Callable[[str], Any], target: str, _exc: BaseException) -> None:
-        os.chmod(target, stat.S_IWRITE)
+        mode = os.stat(target).st_mode
+        add_bits = stat.S_IWRITE | (stat.S_IREAD | stat.S_IEXEC if os.path.isdir(target) else 0)
+        os.chmod(target, mode | add_bits)
         func(target)
 
     shutil.rmtree(path, onexc=_on_exc)

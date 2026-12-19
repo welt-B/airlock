@@ -3,6 +3,7 @@ package rag
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -338,5 +339,80 @@ func TestEngine_LongParagraphNoDoubleOverlapAndRepoIsolation(t *testing.T) {
 		if strings.Contains(strings.ToLower(r.Title), "beta") {
 			t.Fatalf("org/alpha search leaked org/beta result: %+v", alphaRes)
 		}
+	}
+}
+
+func TestChunkMarkdownDocs_SkipsSymlinksAndCaseInsensitiveGitDir(t *testing.T) {
+	repoDir := t.TempDir()
+	docsDir := filepath.Join(repoDir, "docs")
+	upperGitDir := filepath.Join(repoDir, ".GIT")
+	nestedGitDir := filepath.Join(docsDir, ".GIT")
+	for _, dir := range []string{docsDir, upperGitDir, nestedGitDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(docsDir, "valid.md"), []byte("# Valid\n\nSafe documentation content."), 0o644); err != nil {
+		t.Fatalf("write valid.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(upperGitDir, "README.md"), []byte("# SecretGit\n\nMust never be indexed."), 0o644); err != nil {
+		t.Fatalf("write .GIT/README.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(nestedGitDir, "hidden.md"), []byte("# NestedGit\n\nMust never be indexed."), 0o644); err != nil {
+		t.Fatalf("write docs/.GIT/hidden.md: %v", err)
+	}
+
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.md")
+	if err := os.WriteFile(outsideFile, []byte("# OutsideSecret\n\nSUPER_SECRET_TOKEN_123"), 0o644); err != nil {
+		t.Fatalf("write outside secret: %v", err)
+	}
+
+	symlinkChecked := true
+	if err := os.Symlink(outsideFile, filepath.Join(docsDir, "escape.md")); err != nil {
+		t.Logf("skipping file symlink escape assertion (OS symlink privilege unavailable): %v", err)
+		symlinkChecked = false
+	} else if err := os.Symlink(outsideDir, filepath.Join(docsDir, "linked_dir")); err != nil {
+		t.Logf("skipping dir symlink escape assertion (OS symlink privilege unavailable): %v", err)
+	}
+
+	chunks, err := chunkMarkdownDocs("acme/sec", repoDir)
+	if err != nil {
+		t.Fatalf("chunkMarkdownDocs failed: %v", err)
+	}
+
+	foundValid := false
+	for _, ch := range chunks {
+		if ch.citationID == "doc:docs/valid.md" {
+			foundValid = true
+		}
+		lowerCite := strings.ToLower(ch.citationID)
+		if strings.Contains(lowerCite, ".git") {
+			t.Fatalf("chunker indexed case-insensitive .git entry: %q", ch.citationID)
+		}
+		if symlinkChecked && (strings.Contains(ch.content, "SUPER_SECRET_TOKEN_123") || strings.Contains(lowerCite, "escape.md") || strings.Contains(lowerCite, "linked_dir")) {
+			t.Fatalf("chunker escaped repo via symlink: citation=%q content=%q", ch.citationID, ch.content)
+		}
+	}
+	if !foundValid {
+		t.Fatalf("expected doc:docs/valid.md to be indexed, got %d chunks", len(chunks))
+	}
+}
+
+func TestVectorMath_GuardsNaNAndInf(t *testing.T) {
+	nan := float32(math.NaN())
+	posInf := float32(math.Inf(1))
+
+	if got := vectorNorm([]float32{nan, 1}); got != 0 {
+		t.Fatalf("vectorNorm(NaN) = %v, want 0", got)
+	}
+	if got := vectorNorm([]float32{posInf, 1}); got != 0 {
+		t.Fatalf("vectorNorm(+Inf) = %v, want 0", got)
+	}
+	if sim, ok := cosineSimilarity([]float32{nan, 1}, []float32{1, 1}); ok || sim != 0 {
+		t.Fatalf("cosineSimilarity(NaN) = (%v, %v), want (0, false)", sim, ok)
+	}
+	if sim, ok := cosineSimilarity([]float32{posInf, 1}, []float32{1, 1}); ok || sim != 0 {
+		t.Fatalf("cosineSimilarity(+Inf) = (%v, %v), want (0, false)", sim, ok)
 	}
 }

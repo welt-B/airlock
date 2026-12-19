@@ -69,9 +69,18 @@ func (inv *Investigator) Run(ctx context.Context, readSession *sdkmcp.ClientSess
 		completionTokens int
 		totalTokens      int
 		repairsUsed      int
-		traceStep        int
+		traceStep        = in.InitialStepIndex
 		inRepair         bool
 	)
+	if inv.traceSvc != nil && strings.TrimSpace(in.WorkflowID) != "" {
+		if existing, err := inv.traceSvc.ListEvents(ctx, in.WorkflowID); err == nil {
+			for _, ev := range existing {
+				if ev.StepIndex > traceStep {
+					traceStep = ev.StepIndex
+				}
+			}
+		}
+	}
 
 	nextTraceStep := func() int {
 		traceStep++

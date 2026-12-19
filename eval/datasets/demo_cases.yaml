@@ -116,9 +116,9 @@ cases:
   m2_test_patch_hint: Assert Paginate(items, '', -5) and limit == 0 do not panic or emit looping cursor.
   issue:
     number: 5
-    title: 'Paginate panics with runtime error: slice bounds out of range when limit <= 0'
+    title: 'Paginate panics with runtime error: makeslice: len out of range when limit <= 0'
     body: 'If a client sends `?limit=-5` into `pagination.Paginate(items, "", -5)`, the service crashes
-      with `panic: runtime error: slice bounds out of range [0:-5]` in `pkg/pagination/cursor.go`. Sending
+      with `panic: runtime error: makeslice: len out of range` in `pkg/pagination/cursor.go`. Sending
       `limit == 0` also returns an empty page with a non-empty `nextToken` pointing back to offset 0,
       causing infinite paging loops.'
     state: open

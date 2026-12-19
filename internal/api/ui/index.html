@@ -873,15 +873,17 @@
           url = base + "/issues/" + raw.slice("issue:#".length);
         } else if (raw.startsWith("file:") || raw.startsWith("doc:")) {
           const rest = raw.slice(raw.indexOf(":") + 1);
-          const m = /^([^:#?\\]+?)(?::(\d+))?$/.exec(rest);
+          const m = /^([^:#?\\]+?)(?::(\d+)(?:-(\d+))?)?$/.exec(rest);
           if (!m) return "";
           const relPath = m[1];
-          const line = m[2] || "";
+          const startLine = m[2] || "";
+          const endLine = m[3] || "";
           if (relPath.startsWith("/") || /[\x00-\x1f]/.test(relPath)) return "";
           const segs = relPath.split("/");
           if (segs.some((s) => !s || s === "." || s === ".." || s.includes(".."))) return "";
           const encodedPath = segs.map(encodeURIComponent).join("/");
-          url = base + "/blob/HEAD/" + encodedPath + (line ? "#L" + line : "");
+          const anchor = startLine ? "#L" + startLine + (endLine ? "-L" + endLine : "") : "";
+          url = base + "/blob/HEAD/" + encodedPath + anchor;
         }
         return url.startsWith("https://github.com/") ? url : "";
       }
@@ -890,7 +892,7 @@
         const raw = String(citation || "").trim();
         const needles = [raw];
         if (raw.startsWith("file:") || raw.startsWith("doc:")) {
-          const rest = raw.slice(raw.indexOf(":") + 1).replace(/:\d+$/, "");
+          const rest = raw.slice(raw.indexOf(":") + 1).replace(/:\d+(?:-\d+)?$/, "");
           if (rest && rest !== raw) needles.push(rest);
         } else if (raw.startsWith("issue:")) {
           const num = raw.slice("issue:".length);
@@ -1542,7 +1544,8 @@
       loadRuns();
       setInterval(() => {
         loadRuns();
-        const curStatus = state.detail && state.detail.run ? String(state.detail.run.status || "") : "";
+        const curRunMatches = state.detail && state.detail.run && state.detail.run.workflow_id === state.selectedID;
+        const curStatus = curRunMatches ? String(state.detail.run.status || "") : "";
         if (state.selectedID && !TERMINAL_STATUSES.has(curStatus)) {
           loadSelectedRun(false);
         }

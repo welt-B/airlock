@@ -68,6 +68,7 @@ type InvestigationInput struct {
 	RevisionRound    int
 	PriorSummary     string
 	ReviewerFeedback string
+	InitialStepIndex int
 }
 
 // InvestigationResult captures the validated (or safely escalated) proposal

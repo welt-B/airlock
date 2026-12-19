@@ -333,6 +333,33 @@ func TestWorkflow_RejectWithFeedbackLoopsBackAndPreservesContext(t *testing.T) {
 	if len(comments) != 1 {
 		t.Fatalf("expected exactly 1 comment after round 1 approval, got %d", len(comments))
 	}
+
+	events, err := h.trace.ListEvents(context.Background(), res.WorkflowID)
+	if err != nil {
+		t.Fatalf("trace.ListEvents: %v", err)
+	}
+	if len(events) < 6 {
+		t.Fatalf("expected >= 6 trace events across Stage 1 -> Round 0 -> HITL -> Round 1 -> Write, got %d", len(events))
+	}
+	if events[0].EventType != "context_prepared" {
+		t.Fatalf("expected first event context_prepared, got %+v", events[0])
+	}
+	var gateCount, decisionCount int
+	for i := 0; i < len(events); i++ {
+		if i > 0 && events[i].StepIndex <= events[i-1].StepIndex {
+			t.Fatalf("non-monotonic StepIndex at [%d]: prev=%d (%s) curr=%d (%s)",
+				i, events[i-1].StepIndex, events[i-1].EventType, events[i].StepIndex, events[i].EventType)
+		}
+		switch events[i].EventType {
+		case "hitl_gate":
+			gateCount++
+		case "hitl_decision":
+			decisionCount++
+		}
+	}
+	if gateCount != 2 || decisionCount != 2 {
+		t.Fatalf("expected 2 hitl_gate and 2 hitl_decision events across revision loop, got gates=%d decisions=%d", gateCount, decisionCount)
+	}
 }
 
 func TestWorkflow_Timeout72hAndCancelProduceZeroWrites(t *testing.T) {

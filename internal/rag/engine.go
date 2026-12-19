@@ -530,7 +530,14 @@ func vectorNorm(v []float32) float64 {
 		fx := float64(x)
 		sum += fx * fx
 	}
-	return math.Sqrt(sum)
+	if math.IsNaN(sum) || math.IsInf(sum, 0) {
+		return 0
+	}
+	norm := math.Sqrt(sum)
+	if math.IsNaN(norm) || math.IsInf(norm, 0) {
+		return 0
+	}
+	return norm
 }
 
 func cosineSimilarity(a, b []float32) (float64, bool) {
@@ -545,10 +552,17 @@ func cosineSimilarity(a, b []float32) (float64, bool) {
 		normA += fa * fa
 		normB += fb * fb
 	}
-	if normA == 0 || normB == 0 {
+	if math.IsNaN(dot) || math.IsInf(dot, 0) ||
+		math.IsNaN(normA) || math.IsInf(normA, 0) ||
+		math.IsNaN(normB) || math.IsInf(normB, 0) ||
+		normA == 0 || normB == 0 {
 		return 0, false
 	}
-	return dot / (math.Sqrt(normA) * math.Sqrt(normB)), true
+	sim := dot / (math.Sqrt(normA) * math.Sqrt(normB))
+	if math.IsNaN(sim) || math.IsInf(sim, 0) {
+		return 0, false
+	}
+	return sim, true
 }
 
 func buildSnippet(content string, maxRunes int) string {

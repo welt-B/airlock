@@ -112,9 +112,13 @@ func run() error {
 	ragEngine := rag.NewEngine(st, embedder)
 	tokenMgr := mcp.NewTokenManager(st, []byte(cfg.ApprovalTokenSecret))
 
-	readSrv := mcp.NewReadServer(mcpRepo, mcpPath, ragEngine)
 	writeSrv := mcp.NewWriteServer(provider, tokenMgr)
-	readHandler, writeHandler := mcp.NewStreamableHTTPHandlers(readSrv, writeSrv)
+	var readHandler http.Handler
+	if mcpRepo != "" && mcpPath != "" {
+		readSrv := mcp.NewReadServer(mcpRepo, mcpPath, ragEngine)
+		readHandler, _ = mcp.NewStreamableHTTPHandlers(readSrv, nil)
+	}
+	_, writeHandler := mcp.NewStreamableHTTPHandlers(nil, writeSrv)
 
 	investigator := agent.NewInvestigator(chatClient, traceSvc, agent.BudgetConfig{
 		MaxSteps:           cfg.MaxInvestigationSteps,

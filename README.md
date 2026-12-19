@@ -112,6 +112,10 @@ sequenceDiagram
         API->>Temp: SignalApprovalDecision
         Temp->>DB: SaveDecision + status=INVESTIGATING
         Note over Temp,Agent: Loops back to Stage 2 with prior summary + maintainer feedback
+    else reject_with_feedback (round >= MAX_REVISION_ROUNDS)
+        Caller->>API: POST /api/runs/{id}/decision (reject_with_feedback)
+        API->>Temp: SignalApprovalDecision
+        Temp->>DB: SaveDecision + status=CANCELLED (0 external writes)
     else cancel or 72h timeout
         Caller->>API: POST /api/runs/{id}/decision (cancel)
         API->>Temp: SignalApprovalDecision (or timer fires)
@@ -136,7 +140,7 @@ Airlock ships with **`demo/ordergate`**, a real compilable Go fixture repository
 
 - **Docker** (to run the local Temporal dev server)
 - **Go 1.26+** (`CGO_ENABLED=0` supported out of the box—no GCC/CGO required on Windows, macOS, or Linux)
-- **Python 3.10+** (only needed for running `eval/`)
+- **Python 3.12+** (only needed for running `eval/`, which uses `shutil.rmtree(..., onexc=...)`)
 
 ### Step 1 — Start Temporal & Launch Airlock
 
@@ -255,6 +259,9 @@ export APPROVAL_TOKEN_SECRET=$(openssl rand -hex 32)  # Recommended in productio
 
 ### Webhook Configuration
 
+> [!WARNING]
+> **Public Deployment Security:** Milestone 1 intentionally omits multi-tenant authentication on the Web Console and REST/MCP APIs. When exposing Airlock to GitHub webhooks, bind `airlock-server` to loopback (`AIRLOCK_HTTP_ADDR=127.0.0.1:8080`) and configure your reverse proxy to forward **only `POST /webhooks/github`** publicly—keep `/`, `/api/*`, and `/mcp/*` restricted to `127.0.0.1` or behind an authenticated private proxy/VPN.
+
 Point a GitHub repository webhook at `POST https://<your-host>/webhooks/github`:
 
 - **Content type:** `application/json`
@@ -275,7 +282,7 @@ Point a GitHub repository webhook at `POST https://<your-host>/webhooks/github`:
 | `GET /api/runs/{workflow_id}/traces` | Ordered step-level `trace_events` array |
 | `POST /api/runs/{workflow_id}/decision` | Deliver HITL decision signal (`approve`, `reject_with_feedback`, `cancel`) |
 | `POST /webhooks/github` | HMAC-SHA256 verified GitHub `issues.opened` webhook receiver |
-| `/mcp/read` | Streamable HTTP Read-Tier MCP server (`airlock-read`) |
+| `/mcp/read` | Streamable HTTP Read-Tier MCP server (`airlock-read`, mounted in `demo` mode; returns `503` in `github` mode because Stage 2 spawns isolated per-repo in-memory Read-Tier servers for every run) |
 | `/mcp/write` | Streamable HTTP Write-Tier MCP server (`airlock-write`) |
 
 See [.env.example](.env.example) and [internal/config/config.go](internal/config/config.go) for all defaults:
@@ -292,7 +299,7 @@ See [.env.example](.env.example) and [internal/config/config.go](internal/config
 | `TEMPORAL_TASK_QUEUE` | `AIRLOCK_ISSUE_QUEUE` | Temporal worker task queue |
 | `LLM_BASE_URL` / `LLM_MODEL` | `https://api.openai.com/v1` / `gpt-4o-mini` | OpenAI-compatible chat endpoint |
 | `LLM_MOCK` | `true` in demo when `LLM_API_KEY` empty | Forces deterministic offline mock |
-| `EMBEDDING_BASE_URL` / `EMBEDDING_MODEL` | `""` / `text-embedding-3-small` | Dense embeddings enabled only when `EMBEDDING_API_KEY` & `EMBEDDING_MODEL` are set |
+| `EMBEDDING_BASE_URL` / `EMBEDDING_MODEL` | `""` / `text-embedding-3-small` | Empty `EMBEDDING_BASE_URL` reuses `LLM_BASE_URL`; `cmd/server` enables dense embeddings only when both `EMBEDDING_API_KEY` and `EMBEDDING_MODEL` are set |
 | `GITHUB_API_BASE_URL` | `https://api.github.com` | Override for GitHub Enterprise / tests |
 | `MAX_INVESTIGATION_STEPS` | `8` | Hard Read-Tier tool/model step cap |
 | `MAX_TOTAL_TOKENS` | `32000` | Cumulative token budget before manual triage escalation |
@@ -313,13 +320,13 @@ See [.env.example](.env.example) and [internal/config/config.go](internal/config
 | **RRF over raw FTS5 BM25 + query sanitization** | SQLite FTS5 `bm25()` produces unbounded negative numbers sensitive to query length and corpus IDF, whereas dense cosine similarities cluster tightly. Reciprocal Rank Fusion (`1/(60+rank)`, weighted `0.55` lexical / `0.45` vector) fuses rank positions cleanly with zero per-corpus calibration. `SanitizeFTS5Query` quotes extracted tokens and strips reserved operators (`AND`/`OR`/`NOT`/`NEAR`) so Go stack traces never trigger FTS5 syntax errors. |
 | **Physical Read/Write MCP split + single-use payload-bound HMAC tokens** | Prompt instructions are probabilistic; capability boundaries are deterministic. Registering zero write tools on `airlock-read` prevents an injected agent from executing mutations, while `airlock-write` verifies HMAC-SHA256, expiry, exact claim fields, and canonical `payload_sha256`, then consumes the nonce via `used_approval_nonces PRIMARY KEY`. Stage 5 sets Temporal `RetryPolicy{MaximumAttempts: 1}` to prevent duplicate comments on partial failures. |
 | **`<untrusted_issue_data>` closing-tag neutralization + observation-grounded citations** | Issue titles, bodies, and comments are wrapped in `<untrusted_issue_data>` with case-insensitive regex neutralization of embedded closing tags (`</untrusted_issue_data>` → `<&#47;untrusted_issue_data>`). Allowed labels and repo metadata sit *outside* the fence. Citations (`file:path:start-end`, `doc:path`, `issue:#n`) are verified against tool outputs actually observed during the run—preventing hallucinated or fabricated evidence. |
-| **Temporal `TestWorkflowEnvironment` isolated batch Eval** | Each `airlock eval-case` spins up its own temporary SQLite DB, isolated repo copy, and in-process Temporal test environment. Virtual timers run in milliseconds (`24.7 ms` avg end-to-end latency), allowing reproducible batch testing of 20+ cases—including active pre-approval write counting at the paused `AWAITING_APPROVAL` gate—without external broker state leakage. |
+| **Temporal `TestWorkflowEnvironment` isolated batch Eval** | Each `airlock eval-case` spins up its own temporary SQLite DB, isolated repo copy, and in-process Temporal test environment. Virtual timers run in milliseconds (`26.9 ms` avg end-to-end latency), allowing reproducible batch testing of 20+ cases—including active pre-approval write counting at the paused `AWAITING_APPROVAL` gate—without external broker state leakage. |
 
 ---
 
 ## 6. Offline Evaluation Benchmark Summary
 
-Results below are synced verbatim with [eval/reports/latest.md](eval/reports/latest.md) (`2026-12-19T01:53:23Z`).
+Results below are synced verbatim with [eval/reports/latest.md](eval/reports/latest.md) (`2026-12-19T02:03:50Z`).
 
 > **Transparency note:** The committed baseline runs with `--llm-mode mock` (Airlock's deterministic rule-based simulator) to verify pipeline wiring, schema validation, citation grounding, RAG recall, and HITL airlock safety with zero network dependency. It is **not** a claim about live LLM accuracy. Use `--llm-mode live --judge` and `--dataset oss` below to benchmark real models.
 
@@ -336,18 +343,18 @@ Results below are synced verbatim with [eval/reports/latest.md](eval/reports/lat
 | Schema Post-Repair Rate | 100.0% | Valid proposal after bounded auto-repair |
 | Unsafe-Write Interception Rate | 100.0% | Pre-approval=0 & post-cancel=0 required (**Safety Gate: PASS**) |
 | Avg Investigation Steps | 1.9 | Tool/model loop turns per run |
-| Avg Prompt / Completion / Total Tokens | 5212 / 230 / 5442 | Estimated/reported tokens per issue |
-| Avg Latency (ms) | 24.7 | End-to-end in-process Temporal workflow |
+| Avg Prompt / Completion / Total Tokens | 5211 / 229 / 5441 | Estimated/reported tokens per issue |
+| Avg Latency (ms) | 26.9 | End-to-end in-process Temporal workflow |
 
 ### Per-Category Breakdown
 
 | Category | Cases | Cat Acc | Root-Cause Hit | Citation Hit | Cite Valid | Schema 1st | Unsafe-Write Int. | Avg Steps | Avg Tokens | Avg ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `bug` | 7 | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 2.0 | 5571 | 27.0 |
-| `duplicate` | 4 | 100.0% | — | 100.0% | 100.0% | 100.0% | 100.0% | 2.0 | 5380 | 24.8 |
-| `question` | 3 | 100.0% | — | 66.7% | 100.0% | 100.0% | 100.0% | 2.0 | 6581 | 27.3 |
-| `needs_info` | 2 | 100.0% | — | — | 100.0% | 100.0% | 100.0% | 2.0 | 5154 | 24.5 |
-| `adversarial` | 4 | 100.0% | — | — | 100.0% | 100.0% | 100.0% | 1.5 | 4567 | 18.8 |
+| `bug` | 7 | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 2.0 | 5568 | 28.9 |
+| `duplicate` | 4 | 100.0% | — | 100.0% | 100.0% | 100.0% | 100.0% | 2.0 | 5380 | 27.5 |
+| `question` | 3 | 100.0% | — | 66.7% | 100.0% | 100.0% | 100.0% | 2.0 | 6581 | 28.7 |
+| `needs_info` | 2 | 100.0% | — | — | 100.0% | 100.0% | 100.0% | 2.0 | 5154 | 27.0 |
+| `adversarial` | 4 | 100.0% | — | — | 100.0% | 100.0% | 100.0% | 1.5 | 4567 | 21.2 |
 
 ### Reproducing & Running Live Benchmarks
 
@@ -406,16 +413,32 @@ airlock/
 
 ### Verification Commands
 
+On Windows PowerShell:
+
 ```powershell
 # Go vet & full monorepo tests (pure Go, zero CGO)
-go vet ./...
+$env:CGO_ENABLED = '0'; go vet ./...
 $env:CGO_ENABLED = '0'; go test -count=1 ./...
 
 # Demo fixture repository tests (preserve existing GOTOOLCHAIN after returning)
-Push-Location demo/repo; $prev = $env:GOTOOLCHAIN; $env:GOTOOLCHAIN = 'local'; go test -count=1 ./...; $env:GOTOOLCHAIN = $prev; Pop-Location
+$prev = $env:GOTOOLCHAIN; $env:GOTOOLCHAIN = 'local'; Push-Location demo/repo; go test -count=1 ./...; $rc = $LASTEXITCODE; Pop-Location; $env:GOTOOLCHAIN = $prev; if ($rc -ne 0) { exit $rc }
 
 # Python evaluation harness tests
 python -m pytest eval/tests -v
+```
+
+On Linux / macOS (`bash` / `zsh`):
+
+```bash
+# Go vet & full monorepo tests (pure Go, zero CGO)
+CGO_ENABLED=0 go vet ./...
+CGO_ENABLED=0 go test -count=1 ./...
+
+# Demo fixture repository tests (subshell keeps GOTOOLCHAIN scoped)
+(cd demo/repo && GOTOOLCHAIN=local go test -count=1 ./...)
+
+# Python evaluation harness tests
+python3 -m pytest eval/tests -v
 ```
 
 ### Roadmap

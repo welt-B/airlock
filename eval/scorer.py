@@ -7,11 +7,11 @@ from typing import Any
 
 VALID_CATEGORIES = frozenset({"bug", "duplicate", "question", "needs_info"})
 _BUCKET_ORDER = ("bug", "duplicate", "question", "needs_info", "adversarial")
-_FILE_CITE_RE = re.compile(r"^file:([^:\s\\]+)(?::\d+(?:-\d+)?)?$")
+_FILE_CITE_RE = re.compile(r"^file:([^:\s]+)(?::\d+(?:-\d+)?)?$")
 
 
 def _normalize_path(raw: str) -> str:
-    return raw.strip().replace("\\", "/").lstrip("./")
+    return re.sub(r"^(?:\./)+", "", raw.strip().replace("\\", "/"))
 
 
 def extract_code_paths(citations: list[str]) -> list[str]:

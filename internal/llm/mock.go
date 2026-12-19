@@ -878,7 +878,7 @@ func buildBugFixPlan(domain, lower string) string {
 }
 
 func selectCitations(category, dupIssue string, issueNum int, ev observedEvidence, repairFeedback string) []string {
-	var out []string
+	out := []string{}
 	seen := map[string]bool{}
 	rejected := strings.ToLower(repairFeedback)
 
@@ -977,7 +977,7 @@ func selectLabels(category, domain string, allowed map[string]bool, repairFeedba
 	}
 
 	rejected := strings.ToLower(repairFeedback)
-	var out []string
+	out := []string{}
 	for _, label := range candidates {
 		if !allowed[label] {
 			continue

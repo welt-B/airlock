@@ -219,5 +219,10 @@ func verifyRepoFileExists(repoPath, relSlash string) error {
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
 		return fmt.Errorf("%q escapes repository root", relSlash)
 	}
+	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+		if strings.EqualFold(seg, ".git") {
+			return fmt.Errorf("%q resolves into .git metadata", relSlash)
+		}
+	}
 	return nil
 }

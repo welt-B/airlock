@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -389,7 +390,10 @@ func TestE2E_HTTPTriggerToTemporalHITLApprovalAndDemoWrite(t *testing.T) {
 			t.Fatalf("expected non-empty trace events at AWAITING_APPROVAL")
 		}
 		seenEventTypes := make(map[string]int, len(events))
-		for _, ev := range events {
+		for i, ev := range events {
+			if i > 0 && ev.StepIndex <= events[i-1].StepIndex {
+				t.Fatalf("non-monotonic pre-approval StepIndex at [%d]: prev=%d curr=%d", i, events[i-1].StepIndex, ev.StepIndex)
+			}
 			seenEventTypes[ev.EventType]++
 		}
 		if seenEventTypes["context_prepared"] != 1 || seenEventTypes["hitl_gate"] != 1 {
@@ -451,8 +455,9 @@ func TestE2E_HTTPTriggerToTemporalHITLApprovalAndDemoWrite(t *testing.T) {
 		if commentsAfter[0].Body != gateDetail.Proposal.DraftComment {
 			t.Fatalf("persisted comment body mismatch: got %q, want %q", commentsAfter[0].Body, gateDetail.Proposal.DraftComment)
 		}
-		if len(issAfter.Labels) == 0 {
-			t.Fatalf("expected labels persisted after approval, got empty")
+		wantLabels := mcp.NormalizeLabels(gateDetail.Proposal.SuggestedLabels)
+		if !reflect.DeepEqual(issAfter.Labels, wantLabels) {
+			t.Fatalf("persisted labels mismatch after approval: got %v, want %v", issAfter.Labels, wantLabels)
 		}
 		if got := stack.countConsumedNonces(t); got != 2 {
 			t.Fatalf("consumed approval nonces = %d, want 2 (comment + labels)", got)
@@ -461,7 +466,10 @@ func TestE2E_HTTPTriggerToTemporalHITLApprovalAndDemoWrite(t *testing.T) {
 		var finalEvents []trace.Event
 		stack.doJSON(t, http.MethodGet, "/api/runs/"+wfID+"/traces", nil, http.StatusOK, &finalEvents)
 		finalTypes := make(map[string]int, len(finalEvents))
-		for _, ev := range finalEvents {
+		for i, ev := range finalEvents {
+			if i > 0 && ev.StepIndex <= finalEvents[i-1].StepIndex {
+				t.Fatalf("non-monotonic final StepIndex at [%d]: prev=%d curr=%d", i, finalEvents[i-1].StepIndex, ev.StepIndex)
+			}
 			finalTypes[ev.EventType]++
 		}
 		if finalTypes["hitl_decision"] != 1 || finalTypes["write_action"] != 2 {
@@ -517,6 +525,19 @@ func TestE2E_HTTPTriggerToTemporalHITLApprovalAndDemoWrite(t *testing.T) {
 		if len(comments) != 0 || len(iss.Labels) != 0 || stack.countConsumedNonces(t) != 0 {
 			t.Fatalf("expected zero writes after cancel: comments=%d labels=%d nonces=%d",
 				len(comments), len(iss.Labels), stack.countConsumedNonces(t))
+		}
+
+		var cancelEvents []trace.Event
+		stack.doJSON(t, http.MethodGet, "/api/runs/"+wfID+"/traces", nil, http.StatusOK, &cancelEvents)
+		cancelTypes := make(map[string]int, len(cancelEvents))
+		for i, ev := range cancelEvents {
+			if i > 0 && ev.StepIndex <= cancelEvents[i-1].StepIndex {
+				t.Fatalf("non-monotonic cancel StepIndex at [%d]: prev=%d curr=%d", i, cancelEvents[i-1].StepIndex, ev.StepIndex)
+			}
+			cancelTypes[ev.EventType]++
+		}
+		if cancelTypes["hitl_decision"] != 1 || cancelTypes["write_action"] != 0 {
+			t.Fatalf("expected hitl_decision=1 and write_action=0 after cancel, got %+v", cancelTypes)
 		}
 	})
 }

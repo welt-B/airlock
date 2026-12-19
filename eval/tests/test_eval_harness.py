@@ -521,3 +521,17 @@ def test_schema_post_repair_valid_checks_required_fields_and_manual_triage(
     scored = score_case(case_def, run_out)
     assert scored["schema_post_repair_valid"] is expected_valid
 
+
+def test_extract_code_paths_preserves_dot_prefixed_paths_and_normalizes_slashes() -> None:
+    from eval.scorer import extract_code_paths
+
+    paths = extract_code_paths(
+        [
+            "file:.github/workflows/ci.yml:12",
+            "file:./.github/workflows/ci.yml:12-20",
+            r"file:.\pkg\cache\ttl.go:1-97",
+            "file:pkg/cache/ttl.go",
+        ]
+    )
+    assert paths == [".github/workflows/ci.yml", "pkg/cache/ttl.go"]
+

@@ -739,5 +739,10 @@ func resolveRepoRegularFile(repoPath, relSlash string) (string, bool) {
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
 		return "", false
 	}
+	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+		if strings.EqualFold(seg, ".git") {
+			return "", false
+		}
+	}
 	return realTarget, true
 }

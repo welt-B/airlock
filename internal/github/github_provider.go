@@ -208,18 +208,18 @@ func (g *GitHubProvider) ResolveRepoPath(ctx context.Context, repo string) (stri
 		return "", fmt.Errorf("github: create reposCacheDir: %w", err)
 	}
 
-	authArgs := g.gitAuthArgs()
 	if _, err := os.Stat(filepath.Join(dest, ".git")); err == nil {
-		args := append(authArgs, "-C", dest, "fetch", "--depth", "50", "origin")
-		if err := g.runGitCtx(ctx, args...); err != nil {
+		if err := g.runGitCtx(ctx, "-C", dest, "fetch", "--depth", "50", "origin"); err != nil {
 			return "", fmt.Errorf("github: git fetch %s: %w", repo, err)
+		}
+		if err := g.runGitCtx(ctx, "-C", dest, "reset", "--hard", "FETCH_HEAD"); err != nil {
+			return "", fmt.Errorf("github: git reset %s: %w", repo, err)
 		}
 		return dest, nil
 	}
 
 	cloneURL := g.cloneURL(owner, name)
-	args := append(authArgs, "clone", "--depth", "50", cloneURL, dest)
-	if err := g.runGitCtx(ctx, args...); err != nil {
+	if err := g.runGitCtx(ctx, "clone", "--depth", "50", cloneURL, dest); err != nil {
 		return "", fmt.Errorf("github: git clone %s: %w", repo, err)
 	}
 	return dest, nil
@@ -337,17 +337,30 @@ func (g *GitHubProvider) cloneURL(owner, name string) string {
 	return fmt.Sprintf("https://github.com/%s/%s.git", owner, name)
 }
 
-func (g *GitHubProvider) gitAuthArgs() []string {
+func (g *GitHubProvider) gitAuthEnv() []string {
 	if g.token == "" {
 		return nil
 	}
-	// Pass credentials inline per invocation so the token is never written into .git/config.
+	// Pass credentials via GIT_CONFIG_* env vars so the token is never written
+	// into .git/config or exposed in process command-line arguments.
 	creds := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + g.token))
-	return []string{"-c", "http.extraheader=AUTHORIZATION: basic " + creds}
+	return []string{
+		"GIT_CONFIG_COUNT=1",
+		"GIT_CONFIG_KEY_0=http.extraheader",
+		"GIT_CONFIG_VALUE_0=AUTHORIZATION: basic " + creds,
+	}
+}
+
+func (g *GitHubProvider) gitCommand(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	if authEnv := g.gitAuthEnv(); len(authEnv) > 0 {
+		cmd.Env = append(os.Environ(), authEnv...)
+	}
+	return cmd
 }
 
 func (g *GitHubProvider) runGitCtx(ctx context.Context, args ...string) error {
-	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd := g.gitCommand(ctx, args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		msg := strings.TrimSpace(string(out))

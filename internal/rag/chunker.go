@@ -53,15 +53,24 @@ func chunkMarkdownDocs(repo, repoPath string) ([]ragChunk, error) {
 		return nil, fmt.Errorf("rag: repo path %q is not a directory", repoPath)
 	}
 
+	absRoot, err := filepath.Abs(repoPath)
+	if err != nil {
+		return nil, fmt.Errorf("rag: resolve repo path %q: %w", repoPath, err)
+	}
+	realRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return nil, fmt.Errorf("rag: eval repo path symlinks %q: %w", repoPath, err)
+	}
+
 	var relPaths []string
-	err = filepath.WalkDir(repoPath, func(path string, d fs.DirEntry, walkErr error) error {
+	err = filepath.WalkDir(realRoot, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		if path == repoPath {
+		if path == realRoot {
 			return nil
 		}
-		rel, err := filepath.Rel(repoPath, path)
+		rel, err := filepath.Rel(realRoot, path)
 		if err != nil {
 			return err
 		}
@@ -69,13 +78,16 @@ func chunkMarkdownDocs(repo, repoPath string) ([]ragChunk, error) {
 
 		if d.IsDir() {
 			name := d.Name()
-			if name == ".git" {
+			if strings.EqualFold(name, ".git") {
 				return filepath.SkipDir
 			}
 			// Only descend into docs/ (and its subdirectories); root files are visited directly.
 			if !strings.Contains(relSlash, "/") && !strings.EqualFold(name, "docs") {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 || !d.Type().IsRegular() {
 			return nil
 		}
 
@@ -92,8 +104,22 @@ func chunkMarkdownDocs(repo, repoPath string) ([]ragChunk, error) {
 
 	var chunks []ragChunk
 	for _, relSlash := range relPaths {
-		fullPath := filepath.Join(repoPath, filepath.FromSlash(relSlash))
-		raw, err := os.ReadFile(fullPath)
+		fullPath := filepath.Join(realRoot, filepath.FromSlash(relSlash))
+		realPath, err := filepath.EvalSymlinks(fullPath)
+		if err != nil {
+			return nil, fmt.Errorf("rag: resolve doc %q: %w", relSlash, err)
+		}
+		realRel, err := filepath.Rel(realRoot, realPath)
+		if err != nil || realRel == "." || realRel == ".." ||
+			strings.HasPrefix(realRel, ".."+string(os.PathSeparator)) ||
+			filepath.IsAbs(realRel) || hasGitSegment(filepath.ToSlash(realRel)) {
+			continue
+		}
+		realInfo, err := os.Stat(realPath)
+		if err != nil || !realInfo.Mode().IsRegular() {
+			continue
+		}
+		raw, err := os.ReadFile(realPath)
 		if err != nil {
 			return nil, fmt.Errorf("rag: read doc %q: %w", relSlash, err)
 		}
@@ -111,6 +137,15 @@ func chunkMarkdownDocs(repo, repoPath string) ([]ragChunk, error) {
 		}
 	}
 	return chunks, nil
+}
+
+func hasGitSegment(relSlash string) bool {
+	for _, seg := range strings.Split(relSlash, "/") {
+		if strings.EqualFold(seg, ".git") {
+			return true
+		}
+	}
+	return false
 }
 
 func isIndexableDoc(relSlash string) bool {

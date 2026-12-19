@@ -793,3 +793,74 @@ func contains(items []string, target string) bool {
 	}
 	return false
 }
+
+func TestInvestigator_SeedsTraceStepFromExistingEventsAndInitialStepIndex(t *testing.T) {
+	ctx := context.Background()
+	repoPath, readSession, traceSvc := setupTestEnv(t)
+
+	// Case 1: existing Stage 1 trace event at step_index=3 -> Stage 2 starts at >= 4.
+	wfID := "wf-seeded-steps"
+	if err := traceSvc.RecordEvent(ctx, trace.Event{
+		WorkflowID: wfID,
+		StepIndex:  3,
+		Stage:      "prepare",
+		EventType:  "context_prepared",
+	}); err != nil {
+		t.Fatalf("RecordEvent seed: %v", err)
+	}
+
+	validJSON := `{
+		"category": "needs_info",
+		"summary": "Need reproduction logs.",
+		"citations": ["issue:#42"],
+		"suggested_labels": ["needs-info"],
+		"draft_comment": "Please share reproduction steps.",
+		"needs_code_fix": false
+	}`
+	inv := NewInvestigator(llm.NewMockClient(llm.MockTurn{
+		Message: llm.Message{Role: llm.RoleAssistant, Content: validJSON},
+		Usage:   llm.Usage{PromptTokens: 50, CompletionTokens: 20, TotalTokens: 70},
+	}), traceSvc, BudgetConfig{})
+
+	if _, err := inv.Run(ctx, readSession, InvestigationInput{
+		WorkflowID:    wfID,
+		Repo:          github.DemoRepoName,
+		RepoPath:      repoPath,
+		Issue:         github.Issue{Number: 42, Title: "Crash", Body: "Fails sometimes"},
+		AllowedLabels: []string{"needs-info"},
+	}); err != nil {
+		t.Fatalf("Run seeded from trace: %v", err)
+	}
+
+	events, err := traceSvc.ListEvents(ctx, wfID)
+	if err != nil {
+		t.Fatalf("ListEvents: %v", err)
+	}
+	if len(events) != 2 || events[0].StepIndex != 3 || events[1].StepIndex != 4 {
+		t.Fatalf("expected step_index sequence [3, 4], got %+v", events)
+	}
+
+	// Case 2: InitialStepIndex=10 with no prior events -> starts at 11.
+	wfInit := "wf-initial-step"
+	inv2 := NewInvestigator(llm.NewMockClient(llm.MockTurn{
+		Message: llm.Message{Role: llm.RoleAssistant, Content: validJSON},
+		Usage:   llm.Usage{PromptTokens: 50, CompletionTokens: 20, TotalTokens: 70},
+	}), traceSvc, BudgetConfig{})
+	if _, err := inv2.Run(ctx, readSession, InvestigationInput{
+		WorkflowID:       wfInit,
+		Repo:             github.DemoRepoName,
+		RepoPath:         repoPath,
+		Issue:            github.Issue{Number: 42, Title: "Crash", Body: "Fails sometimes"},
+		AllowedLabels:    []string{"needs-info"},
+		InitialStepIndex: 10,
+	}); err != nil {
+		t.Fatalf("Run with InitialStepIndex: %v", err)
+	}
+	initEvents, err := traceSvc.ListEvents(ctx, wfInit)
+	if err != nil {
+		t.Fatalf("ListEvents init: %v", err)
+	}
+	if len(initEvents) != 1 || initEvents[0].StepIndex != 11 {
+		t.Fatalf("expected step_index [11], got %+v", initEvents)
+	}
+}

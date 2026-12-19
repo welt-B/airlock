@@ -3,6 +3,7 @@ package github
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -415,6 +416,125 @@ func TestGitHubProvider_RESTEndpointsAgainstMockServer(t *testing.T) {
 		if auth != "Bearer "+token {
 			t.Fatalf("request %d had wrong Authorization header: %q", i, auth)
 		}
+	}
+}
+
+func TestGitHubProvider_GitAuthUsesEnvNotArgv(t *testing.T) {
+	const token = "ghp_super_secret_pat_value"
+	wantCreds := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
+
+	p := NewGitHubProvider("https://api.github.com", token, t.TempDir(), nil)
+	env := p.gitAuthEnv()
+	wantEnv := []string{
+		"GIT_CONFIG_COUNT=1",
+		"GIT_CONFIG_KEY_0=http.extraheader",
+		"GIT_CONFIG_VALUE_0=AUTHORIZATION: basic " + wantCreds,
+	}
+	if !reflect.DeepEqual(env, wantEnv) {
+		t.Fatalf("gitAuthEnv mismatch:\ngot:  %v\nwant: %v", env, wantEnv)
+	}
+
+	cmd := p.gitCommand(context.Background(), "-C", "/repo", "fetch", "--depth", "50", "origin")
+	for _, arg := range cmd.Args {
+		if strings.Contains(arg, token) || strings.Contains(arg, wantCreds) || strings.Contains(strings.ToLower(arg), "extraheader") {
+			t.Fatalf("git command argv leaked auth credential: %v", cmd.Args)
+		}
+	}
+	envJoined := strings.Join(cmd.Env, "\n")
+	for _, entry := range wantEnv {
+		if !strings.Contains(envJoined, entry) {
+			t.Fatalf("git command Env missing %q", entry)
+		}
+	}
+
+	// Empty token omits GIT_CONFIG_* auth overrides.
+	anon := NewGitHubProvider("https://api.github.com", "", t.TempDir(), nil)
+	if got := anon.gitAuthEnv(); len(got) != 0 {
+		t.Fatalf("expected empty gitAuthEnv for empty token, got %v", got)
+	}
+}
+
+func TestGitHubProvider_ResolveRepoPathRefreshesWorkingTree(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	bareDir := filepath.Join(root, "remote.git")
+	workDir := filepath.Join(root, "work")
+	cacheDir := filepath.Join(root, "cache")
+
+	if out, err := exec.Command("git", "init", "--bare", bareDir).CombinedOutput(); err != nil {
+		t.Fatalf("git init --bare: %v\n%s", err, string(out))
+	}
+	if out, err := exec.Command("git", "init", "-b", "main", workDir).CombinedOutput(); err != nil {
+		// Fallback for older git without -b on init.
+		if out2, err2 := exec.Command("git", "init", workDir).CombinedOutput(); err2 != nil {
+			t.Fatalf("git init work: %v (%s) / %v (%s)", err, string(out), err2, string(out2))
+		}
+	}
+	runGitForTest(t, workDir, "config", "user.email", "test@airlock.local")
+	runGitForTest(t, workDir, "config", "user.name", "Airlock Test")
+	if err := os.WriteFile(filepath.Join(workDir, "README.md"), []byte("version 1\n"), 0o644); err != nil {
+		t.Fatalf("write README v1: %v", err)
+	}
+	runGitForTest(t, workDir, "add", ".")
+	runGitForTest(t, workDir, "commit", "-m", "initial commit")
+	branch := strings.TrimSpace(runGitForTest(t, workDir, "rev-parse", "--abbrev-ref", "HEAD"))
+	bareURL := "file://" + filepath.ToSlash(bareDir)
+	if !strings.HasPrefix(bareURL, "file:///") {
+		bareURL = "file:///" + filepath.ToSlash(bareDir)
+	}
+	runGitForTest(t, workDir, "remote", "add", "origin", bareURL)
+	runGitForTest(t, workDir, "push", "-u", "origin", branch)
+	runGitForTest(t, bareDir, "symbolic-ref", "HEAD", "refs/heads/"+branch)
+
+	// Pre-populate cache clone matching GitHubProvider's layout (<owner>__<name>).
+	dest := filepath.Join(cacheDir, "acme__widget")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatalf("mkdir cacheDir: %v", err)
+	}
+	if out, err := exec.Command("git", "clone", "--depth", "50", bareURL, dest).CombinedOutput(); err != nil {
+		t.Fatalf("seed clone: %v\n%s", err, string(out))
+	}
+
+	p := NewGitHubProvider("https://api.github.com", "", cacheDir, nil)
+	gotPath, err := p.ResolveRepoPath(ctx, "acme/widget")
+	if err != nil {
+		t.Fatalf("first ResolveRepoPath: %v", err)
+	}
+	if gotPath != dest {
+		t.Fatalf("ResolveRepoPath = %q, want %q", gotPath, dest)
+	}
+	v1, err := os.ReadFile(filepath.Join(dest, "README.md"))
+	if err != nil {
+		t.Fatalf("read cached README v1: %v", err)
+	}
+	if strings.TrimSpace(string(v1)) != "version 1" {
+		t.Fatalf("expected version 1 before second push, got %q", string(v1))
+	}
+
+	// Push commit 2 updating README.md and adding second.txt.
+	if err := os.WriteFile(filepath.Join(workDir, "README.md"), []byte("version 2\n"), 0o644); err != nil {
+		t.Fatalf("write README v2: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "second.txt"), []byte("new file\n"), 0o644); err != nil {
+		t.Fatalf("write second.txt: %v", err)
+	}
+	runGitForTest(t, workDir, "add", ".")
+	runGitForTest(t, workDir, "commit", "-m", "second commit")
+	runGitForTest(t, workDir, "push", "origin", "HEAD")
+
+	// Second ResolveRepoPath must fetch AND reset --hard FETCH_HEAD so working tree reflects commit 2.
+	if _, err := p.ResolveRepoPath(ctx, "acme/widget"); err != nil {
+		t.Fatalf("second ResolveRepoPath: %v", err)
+	}
+	v2, err := os.ReadFile(filepath.Join(dest, "README.md"))
+	if err != nil {
+		t.Fatalf("read cached README v2: %v", err)
+	}
+	if strings.TrimSpace(string(v2)) != "version 2" {
+		t.Fatalf("working tree not refreshed after second push: README.md=%q, want %q", string(v2), "version 2")
+	}
+	if second, err := os.ReadFile(filepath.Join(dest, "second.txt")); err != nil || strings.TrimSpace(string(second)) != "new file" {
+		t.Fatalf("expected second.txt from commit 2 after refresh, got content=%q err=%v", string(second), err)
 	}
 }
 
