@@ -244,6 +244,10 @@ type observedEvidence struct {
 }
 
 func ruleBasedDemoChat(_ context.Context, req ChatRequest) (*ChatResponse, error) {
+	if len(req.Tools) == 0 && isStage3PatchPrompt(req.Messages) {
+		return ruleBasedDemoFix(req)
+	}
+
 	available := make(map[string]bool, len(req.Tools))
 	for _, t := range req.Tools {
 		available[t.Name] = true
@@ -988,4 +992,487 @@ func selectLabels(category, domain string, allowed map[string]bool, repairFeedba
 		out = append(out, label)
 	}
 	return out
+}
+
+type demoPatchPayload struct {
+	Explanation string          `json:"explanation"`
+	Edits       []demoPatchEdit `json:"edits"`
+}
+
+type demoPatchEdit struct {
+	Path      string `json:"path"`
+	Operation string `json:"operation"`
+	Search    string `json:"search,omitempty"`
+	Replace   string `json:"replace"`
+}
+
+var rePreloadedFileBlock = regexp.MustCompile("(?s)File:\\s*([^\\r\\n]+)\\r?\\n```go\\r?\\n(.*?)\\r?\\n```")
+
+func isStage3PatchPrompt(msgs []Message) bool {
+	for _, m := range msgs {
+		if m.Role == RoleSystem && strings.Contains(m.Content, "Airlock Stage 3 Patch Fixer") && strings.Contains(m.Content, "edits") {
+			return true
+		}
+	}
+	return false
+}
+
+func extractPreloadedFiles(prompt string) map[string]string {
+	files := make(map[string]string)
+	for _, m := range rePreloadedFileBlock.FindAllStringSubmatch(prompt, -1) {
+		rel := strings.TrimSpace(strings.ReplaceAll(m[1], `\`, "/"))
+		if rel != "" {
+			files[rel] = strings.ReplaceAll(m[2], "\r\n", "\n")
+		}
+	}
+	return files
+}
+
+func ruleBasedDemoFix(req ChatRequest) (*ChatResponse, error) {
+	userPrompt := firstUserMessage(req.Messages)
+	cleanText := sanitizeIssueText(extractFencedIssue(userPrompt))
+	lower := strings.ToLower(cleanText)
+	files := extractPreloadedFiles(userPrompt)
+
+	plan := buildDemoPatchPlan(lower, files)
+	rawJSON, err := json.Marshal(plan)
+	if err != nil {
+		return nil, fmt.Errorf("mock demo marshal patch plan: %w", err)
+	}
+	msg := Message{
+		Role:    RoleAssistant,
+		Content: string(rawJSON),
+	}
+	return &ChatResponse{
+		Model:   mockModelName,
+		Message: msg,
+		Usage:   populateFallbackUsage(Usage{}, req, msg),
+	}, nil
+}
+
+func buildDemoPatchPlan(lower string, files map[string]string) demoPatchPayload {
+	// Bug #2: cache.Stats() missing RLock/RUnlock (check before Bug #1 since both target pkg/cache/ttl.go).
+	if src, ok := files["pkg/cache/ttl.go"]; ok &&
+		(strings.Contains(lower, "stats") || strings.Contains(lower, "data race") || strings.Contains(lower, "concurrent map")) &&
+		strings.Contains(src, "func (c *Cache) Stats() Stats {\n\treturn Stats{") {
+		return demoPatchPayload{
+			Explanation: "Acquire c.mu.RLock()/RUnlock() inside Cache.Stats() to prevent data races and concurrent map panics, and add a concurrent access regression test.",
+			Edits: []demoPatchEdit{
+				{
+					Path:      "pkg/cache/ttl.go",
+					Operation: "replace",
+					Search:    "func (c *Cache) Stats() Stats {\n\treturn Stats{\n\t\tEntries: len(c.entries),\n\t\tHits:    c.hits,\n\t\tMisses:  c.misses,\n\t}\n}",
+					Replace:   "func (c *Cache) Stats() Stats {\n\tc.mu.RLock()\n\tdefer c.mu.RUnlock()\n\n\treturn Stats{\n\t\tEntries: len(c.entries),\n\t\tHits:    c.hits,\n\t\tMisses:  c.misses,\n\t}\n}",
+				},
+				{
+					Path:      "pkg/cache/repro_stats_race_test.go",
+					Operation: "create",
+					Replace: strings.Join([]string{
+						"package cache",
+						"",
+						"import (",
+						"\t\"sync\"",
+						"\t\"testing\"",
+						"\t\"time\"",
+						")",
+						"",
+						"func TestCache_StatsConcurrentAccess(t *testing.T) {",
+						"\tc := New()",
+						"\tvar wg sync.WaitGroup",
+						"\tfor i := 0; i < 8; i++ {",
+						"\t\twg.Add(1)",
+						"\t\tgo func() {",
+						"\t\t\tdefer wg.Done()",
+						"\t\t\tfor j := 0; j < 200; j++ {",
+						"\t\t\t\tc.Set(\"k\", j, time.Minute)",
+						"\t\t\t\t_, _ = c.Get(\"k\")",
+						"\t\t\t\t_ = c.Stats()",
+						"\t\t\t}",
+						"\t\t}()",
+						"\t}",
+						"\twg.Wait()",
+						"}",
+						"",
+					}, "\n"),
+				},
+			},
+		}
+	}
+
+	// Bug #1: ttl == 0 expires immediately instead of persisting without expiry.
+	if src, ok := files["pkg/cache/ttl.go"]; ok &&
+		strings.Contains(src, "expiresAt := c.now().Add(ttl)") &&
+		(strings.Contains(lower, "ttl == 0") || strings.Contains(lower, "ttl==0") || strings.Contains(lower, "expire immediately") || strings.Contains(lower, "without expiry")) {
+		return demoPatchPayload{
+			Explanation: "Leave expiresAt zero when ttl <= 0 in Cache.Set and skip expiration when expiresAt is zero in Cache.Get, with a regression test verifying persistence.",
+			Edits: []demoPatchEdit{
+				{
+					Path:      "pkg/cache/ttl.go",
+					Operation: "replace",
+					Search:    "\texpiresAt := c.now().Add(ttl)\n\tc.entries[key] = entry{\n\t\tvalue:     value,\n\t\texpiresAt: expiresAt,\n\t}",
+					Replace:   "\tvar expiresAt time.Time\n\tif ttl > 0 {\n\t\texpiresAt = c.now().Add(ttl)\n\t}\n\tc.entries[key] = entry{\n\t\tvalue:     value,\n\t\texpiresAt: expiresAt,\n\t}",
+				},
+				{
+					Path:      "pkg/cache/ttl.go",
+					Operation: "replace",
+					Search:    "\tif !c.now().Before(e.expiresAt) {",
+					Replace:   "\tif !e.expiresAt.IsZero() && !c.now().Before(e.expiresAt) {",
+				},
+				{
+					Path:      "pkg/cache/repro_ttl_zero_test.go",
+					Operation: "create",
+					Replace: strings.Join([]string{
+						"package cache",
+						"",
+						"import (",
+						"\t\"testing\"",
+						"\t\"time\"",
+						")",
+						"",
+						"func TestCache_ZeroTTLPersists(t *testing.T) {",
+						"\tnow := time.Date(2026, 1, 10, 9, 0, 0, 0, time.UTC)",
+						"\tc := NewWithClock(func() time.Time { return now })",
+						"",
+						"\tc.Set(\"feature:flag\", true, 0)",
+						"\tnow = now.Add(24 * time.Hour)",
+						"",
+						"\tgot, ok := c.Get(\"feature:flag\")",
+						"\tif !ok || got != true {",
+						"\t\tt.Fatalf(\"expected entry with ttl==0 to persist, got (%v, %v)\", got, ok)",
+						"\t}",
+						"\tc.Delete(\"feature:flag\")",
+						"\tif _, ok := c.Get(\"feature:flag\"); ok {",
+						"\t\tt.Fatalf(\"expected miss after delete\")",
+						"\t}",
+						"}",
+						"",
+					}, "\n"),
+				},
+			},
+		}
+	}
+
+	// Bug #3: webhook header casing and optional sha256= prefix.
+	if src, ok := files["pkg/webhook/verify.go"]; ok &&
+		strings.Contains(src, "sig := headers[SignatureHeader]") &&
+		(strings.Contains(lower, "webhook") || strings.Contains(lower, "verifyheader") || strings.Contains(lower, "x-hub-signature") || strings.Contains(lower, "sha256=")) {
+		return demoPatchPayload{
+			Explanation: "Strip an optional case-insensitive sha256= prefix in VerifySignature and match SignatureHeader case-insensitively in VerifyHeader, with a regression test.",
+			Edits: []demoPatchEdit{
+				{
+					Path:      "pkg/webhook/verify.go",
+					Operation: "replace",
+					Search:    "\t\"errors\"\n)",
+					Replace:   "\t\"errors\"\n\t\"strings\"\n)",
+				},
+				{
+					Path:      "pkg/webhook/verify.go",
+					Operation: "replace",
+					Search:    "func VerifySignature(secret []byte, signatureHex string, body []byte) bool {\n\tgot, err := hex.DecodeString(signatureHex)",
+					Replace:   "func VerifySignature(secret []byte, signatureHex string, body []byte) bool {\n\tif len(signatureHex) >= 7 && strings.EqualFold(signatureHex[:7], \"sha256=\") {\n\t\tsignatureHex = signatureHex[7:]\n\t}\n\tgot, err := hex.DecodeString(signatureHex)",
+				},
+				{
+					Path:      "pkg/webhook/verify.go",
+					Operation: "replace",
+					Search:    "func VerifyHeader(secret []byte, headers map[string]string, body []byte) error {\n\tsig := headers[SignatureHeader]\n\tif sig == \"\" {\n\t\treturn ErrMissingSignature\n\t}",
+					Replace:   "func VerifyHeader(secret []byte, headers map[string]string, body []byte) error {\n\tvar sig string\n\tfor k, v := range headers {\n\t\tif strings.EqualFold(k, SignatureHeader) {\n\t\t\tsig = v\n\t\t\tbreak\n\t\t}\n\t}\n\tif sig == \"\" {\n\t\treturn ErrMissingSignature\n\t}",
+				},
+				{
+					Path:      "pkg/webhook/repro_verify_test.go",
+					Operation: "create",
+					Replace: strings.Join([]string{
+						"package webhook",
+						"",
+						"import (",
+						"\t\"errors\"",
+						"\t\"testing\"",
+						")",
+						"",
+						"func TestVerifyHeader_LowercaseHeaderAndPrefix(t *testing.T) {",
+						"\tsecret := []byte(\"whsec_test_secret\")",
+						"\tbody := []byte(`{\"event\":\"order.paid\"}`)",
+						"\tdigest := ComputeSignature(secret, body)",
+						"",
+						"\tfor _, tc := range []map[string]string{",
+						"\t\t{\"x-hub-signature-256\": \"sha256=\" + digest},",
+						"\t\t{\"X-HUB-SIGNATURE-256\": \"SHA256=\" + digest},",
+						"\t} {",
+						"\t\tif err := VerifyHeader(secret, tc, body); err != nil {",
+						"\t\t\tt.Fatalf(\"VerifyHeader(%v) failed: %v\", tc, err)",
+						"\t\t}",
+						"\t}",
+						"",
+						"\tbad := map[string]string{\"x-hub-signature-256\": \"sha256=deadbeef\"}",
+						"\tif err := VerifyHeader(secret, bad, body); !errors.Is(err, ErrInvalidSignature) {",
+						"\t\tt.Fatalf(\"expected ErrInvalidSignature, got %v\", err)",
+						"\t}",
+						"}",
+						"",
+					}, "\n"),
+				},
+			},
+		}
+	}
+
+	// Bug #5: pagination.Paginate panics or loops on limit <= 0 (check before Bug #4).
+	if src, ok := files["pkg/pagination/cursor.go"]; ok &&
+		strings.Contains(src, "func Paginate(items []string, token string, limit int)") &&
+		(strings.Contains(lower, "limit <= 0") || strings.Contains(lower, "limit<=0") || strings.Contains(lower, "limit=-") || strings.Contains(lower, "makeslice") || strings.Contains(lower, "paginate")) {
+		return demoPatchPayload{
+			Explanation: "Apply DefaultLimit (25) when Paginate receives limit <= 0 to prevent slice panics and zero-progress loops, and add boundary tests.",
+			Edits: []demoPatchEdit{
+				{
+					Path:      "pkg/pagination/cursor.go",
+					Operation: "replace",
+					Search:    "// ErrInvalidCursor is returned when a pagination token cannot be decoded.\nvar ErrInvalidCursor = errors.New(\"pagination: invalid cursor\")",
+					Replace:   "// DefaultLimit is applied when callers omit limit or pass limit <= 0.\nconst DefaultLimit = 25\n\n// ErrInvalidCursor is returned when a pagination token cannot be decoded.\nvar ErrInvalidCursor = errors.New(\"pagination: invalid cursor\")",
+				},
+				{
+					Path:      "pkg/pagination/cursor.go",
+					Operation: "replace",
+					Search:    "func Paginate(items []string, token string, limit int) (page []string, nextToken string, err error) {\n\tc, err := DecodeCursor(token)",
+					Replace:   "func Paginate(items []string, token string, limit int) (page []string, nextToken string, err error) {\n\tif limit <= 0 {\n\t\tlimit = DefaultLimit\n\t}\n\tc, err := DecodeCursor(token)",
+				},
+				{
+					Path:      "pkg/pagination/repro_paginate_limit_test.go",
+					Operation: "create",
+					Replace: strings.Join([]string{
+						"package pagination",
+						"",
+						"import (",
+						"\t\"fmt\"",
+						"\t\"testing\"",
+						")",
+						"",
+						"func TestPaginate_NonPositiveLimitUsesDefault(t *testing.T) {",
+						"\titems := make([]string, 30)",
+						"\tfor i := range items {",
+						"\t\titems[i] = fmt.Sprintf(\"item-%d\", i)",
+						"\t}",
+						"",
+						"\tfor _, badLimit := range []int{-5, 0} {",
+						"\t\tp1, tok, err := Paginate(items, \"\", badLimit)",
+						"\t\tif err != nil {",
+						"\t\t\tt.Fatalf(\"limit %d page 1 error: %v\", badLimit, err)",
+						"\t\t}",
+						"\t\tif len(p1) != DefaultLimit || tok == \"\" {",
+						"\t\t\tt.Fatalf(\"limit %d page 1 len=%d tok=%q, want %d and non-empty\", badLimit, len(p1), tok, DefaultLimit)",
+						"\t\t}",
+						"\t\tp2, tok2, err := Paginate(items, tok, badLimit)",
+						"\t\tif err != nil {",
+						"\t\t\tt.Fatalf(\"limit %d page 2 error: %v\", badLimit, err)",
+						"\t\t}",
+						"\t\tif len(p2) != 5 || tok2 != \"\" {",
+						"\t\t\tt.Fatalf(\"limit %d page 2 len=%d tok=%q, want 5 and empty\", badLimit, len(p2), tok2)",
+						"\t\t}",
+						"\t}",
+						"}",
+						"",
+					}, "\n"),
+				},
+			},
+		}
+	}
+
+	// Bug #4: pagination cursor encoding/decoding uses RawURLEncoding (with StdEncoding fallback).
+	if src, ok := files["pkg/pagination/cursor.go"]; ok &&
+		strings.Contains(src, "base64.StdEncoding.DecodeString(token)") &&
+		(strings.Contains(lower, "decodecursor") || strings.Contains(lower, "rawurlencoding") || strings.Contains(lower, "base64") || strings.Contains(lower, "illegal base64")) {
+		return demoPatchPayload{
+			Explanation: "Encode cursors with base64.RawURLEncoding and decode unpadded URL-safe tokens in DecodeCursor (with StdEncoding fallback for legacy tokens), plus a regression test.",
+			Edits: []demoPatchEdit{
+				{
+					Path:      "pkg/pagination/cursor.go",
+					Operation: "replace",
+					Search:    "\t\"fmt\"\n)",
+					Replace:   "\t\"fmt\"\n\t\"strings\"\n)",
+				},
+				{
+					Path:      "pkg/pagination/cursor.go",
+					Operation: "replace",
+					Search:    "\treturn base64.StdEncoding.EncodeToString(raw)",
+					Replace:   "\treturn base64.RawURLEncoding.EncodeToString(raw)",
+				},
+				{
+					Path:      "pkg/pagination/cursor.go",
+					Operation: "replace",
+					Search:    "\traw, err := base64.StdEncoding.DecodeString(token)\n\tif err != nil {\n\t\treturn Cursor{}, fmt.Errorf(\"%w: %v\", ErrInvalidCursor, err)\n\t}",
+					Replace:   "\traw, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(token, \"=\"))\n\tif err != nil {\n\t\traw, err = base64.StdEncoding.DecodeString(token)\n\t\tif err != nil {\n\t\t\treturn Cursor{}, fmt.Errorf(\"%w: %v\", ErrInvalidCursor, err)\n\t\t}\n\t}",
+				},
+				{
+					Path:      "pkg/pagination/repro_cursor_encoding_test.go",
+					Operation: "create",
+					Replace: strings.Join([]string{
+						"package pagination",
+						"",
+						"import (",
+						"\t\"encoding/base64\"",
+						"\t\"strings\"",
+						"\t\"testing\"",
+						")",
+						"",
+						"func TestCursor_RawURLEncodingAndLegacyFallback(t *testing.T) {",
+						"\ttok := EncodeCursor(Cursor{Offset: 10})",
+						"\tif strings.ContainsAny(tok, \"+/=\") {",
+						"\t\tt.Fatalf(\"expected unpadded URL-safe cursor, got %q\", tok)",
+						"\t}",
+						"\tgot, err := DecodeCursor(tok)",
+						"\tif err != nil || got.Offset != 10 {",
+						"\t\tt.Fatalf(\"DecodeCursor(%q) = (%+v, %v), want offset 10\", tok, got, err)",
+						"\t}",
+						"",
+						"\turlSafe := base64.RawURLEncoding.EncodeToString([]byte(`{\"offset\":7,\"x\":\">>>???\"}`))",
+						"\tif !strings.Contains(urlSafe, \"-\") || !strings.Contains(urlSafe, \"_\") {",
+						"\t\tt.Fatalf(\"expected test token %q to contain - and _\", urlSafe)",
+						"\t}",
+						"\tgotURL, err := DecodeCursor(urlSafe)",
+						"\tif err != nil || gotURL.Offset != 7 {",
+						"\t\tt.Fatalf(\"DecodeCursor(urlSafe) = (%+v, %v), want offset 7\", gotURL, err)",
+						"\t}",
+						"",
+						"\tlegacy := base64.StdEncoding.EncodeToString([]byte(`{\"offset\":10}`))",
+						"\tgotLegacy, err := DecodeCursor(legacy)",
+						"\tif err != nil || gotLegacy.Offset != 10 {",
+						"\t\tt.Fatalf(\"DecodeCursor(legacy) = (%+v, %v), want offset 10\", gotLegacy, err)",
+						"\t}",
+						"}",
+						"",
+					}, "\n"),
+				},
+			},
+		}
+	}
+
+	// Bug #6: low-RPM rate limiter integer division.
+	if src, ok := files["pkg/ratelimit/limiter.go"]; ok &&
+		strings.Contains(src, "refillPerSec := float64(ratePerMinute / 60)") &&
+		(strings.Contains(lower, "rateperminute") || strings.Contains(lower, "refillpersecond") || strings.Contains(lower, "rpm") || strings.Contains(lower, "ratelimit") || strings.Contains(lower, "limiter")) {
+		return demoPatchPayload{
+			Explanation: "Clamp negative ratePerMinute to 0 and compute refillPerSec using floating-point division (float64(ratePerMinute) / 60.0), with a low-RPM regression test.",
+			Edits: []demoPatchEdit{
+				{
+					Path:      "pkg/ratelimit/limiter.go",
+					Operation: "replace",
+					Search:    "\trefillPerSec := float64(ratePerMinute / 60)",
+					Replace:   "\tif ratePerMinute < 0 {\n\t\tratePerMinute = 0\n\t}\n\trefillPerSec := float64(ratePerMinute) / 60.0",
+				},
+				{
+					Path:      "pkg/ratelimit/repro_low_rpm_test.go",
+					Operation: "create",
+					Replace: strings.Join([]string{
+						"package ratelimit",
+						"",
+						"import (",
+						"\t\"testing\"",
+						"\t\"time\"",
+						")",
+						"",
+						"func TestLimiter_LowRPMFractionalRefill(t *testing.T) {",
+						"\tbase := time.Date(2026, 1, 15, 14, 0, 0, 0, time.UTC)",
+						"\traw := NewLimiter(30, 5)",
+						"\tif raw.RefillPerSecond() != 0.5 {",
+						"\t\tt.Fatalf(\"RefillPerSecond() = %v, want 0.5\", raw.RefillPerSecond())",
+						"\t}",
+						"",
+						"\tlim := &Limiter{",
+						"\t\trefillPerSec: raw.RefillPerSecond(),",
+						"\t\tburst:        5,",
+						"\t\ttokens:       5,",
+						"\t\tlastRefill:   base,",
+						"\t}",
+						"\tfor i := 0; i < 5; i++ {",
+						"\t\tif !lim.AllowAt(base) {",
+						"\t\t\tt.Fatalf(\"expected burst token %d to pass\", i+1)",
+						"\t\t}",
+						"\t}",
+						"\tif lim.AllowAt(base) {",
+						"\t\tt.Fatalf(\"expected 6th immediate request denied\")",
+						"\t}",
+						"\tif !lim.AllowAt(base.Add(2 * time.Second)) {",
+						"\t\tt.Fatalf(\"expected 1 token refilled after 2s at 30 RPM\")",
+						"\t}",
+						"",
+						"\tif neg := NewLimiter(-10, 1); neg.RefillPerSecond() != 0 {",
+						"\t\tt.Fatalf(\"negative RPM RefillPerSecond() = %v, want 0\", neg.RefillPerSecond())",
+						"\t}",
+						"}",
+						"",
+					}, "\n"),
+				},
+			},
+		}
+	}
+
+	// Bug #7: worker pool goroutine leak on full resCh after context cancellation.
+	if src, ok := files["pkg/worker/pool.go"]; ok &&
+		strings.Contains(src, "resCh <- res") &&
+		(strings.Contains(lower, "resch") || strings.Contains(lower, "goroutine") || strings.Contains(lower, "worker") || strings.Contains(lower, "pool.start")) {
+		return demoPatchPayload{
+			Explanation: "Select on <-ctx.Done() when sending results to resCh so worker goroutines exit cleanly after cancellation even when resCh is full, and add a regression test.",
+			Edits: []demoPatchEdit{
+				{
+					Path:      "pkg/worker/pool.go",
+					Operation: "replace",
+					Search:    "\t\t\t\t\tres := p.handler(ctx, job)\n\t\t\t\t\tresCh <- res",
+					Replace:   "\t\t\t\t\tres := p.handler(ctx, job)\n\t\t\t\t\tselect {\n\t\t\t\t\tcase <-ctx.Done():\n\t\t\t\t\t\treturn\n\t\t\t\t\tcase resCh <- res:\n\t\t\t\t\t}",
+				},
+				{
+					Path:      "pkg/worker/repro_cancel_leak_test.go",
+					Operation: "create",
+					Replace: strings.Join([]string{
+						"package worker",
+						"",
+						"import (",
+						"\t\"context\"",
+						"\t\"testing\"",
+						"\t\"time\"",
+						")",
+						"",
+						"func TestPool_ClosesResultsChannelOnCancelWithFullBuffer(t *testing.T) {",
+						"\tctx, cancel := context.WithCancel(context.Background())",
+						"\tstarted := make(chan struct{}, 20)",
+						"\tpool := NewPool(2, 1, func(ctx context.Context, job Job) Result {",
+						"\t\tselect {",
+						"\t\tcase started <- struct{}{}:",
+						"\t\tdefault:",
+						"\t\t}",
+						"\t\treturn Result{JobID: job.ID, Output: job.Payload}",
+						"\t})",
+						"",
+						"\tjobs := []Job{",
+						"\t\t{ID: \"1\", Payload: \"a\"},",
+						"\t\t{ID: \"2\", Payload: \"b\"},",
+						"\t\t{ID: \"3\", Payload: \"c\"},",
+						"\t\t{ID: \"4\", Payload: \"d\"},",
+						"\t}",
+						"\tresCh := pool.Start(ctx, jobs)",
+						"",
+						"\t// Wait until workers have executed at least 2 jobs so resCh (cap 1) is saturated.",
+						"\t<-started",
+						"\t<-started",
+						"\tcancel()",
+						"",
+						"\tdeadline := time.After(2 * time.Second)",
+						"\tfor {",
+						"\t\tselect {",
+						"\t\tcase _, ok := <-resCh:",
+						"\t\t\tif !ok {",
+						"\t\t\t\treturn",
+						"\t\t\t}",
+						"\t\tcase <-deadline:",
+						"\t\t\tt.Fatal(\"timed out waiting for resCh to close after context cancellation\")",
+						"\t\t}",
+						"\t}",
+						"}",
+						"",
+					}, "\n"),
+				},
+			},
+		}
+	}
+
+	return demoPatchPayload{
+		Explanation: "No matching deterministic offline patch rule for the provided issue and pre-loaded files.",
+		Edits:       []demoPatchEdit{},
+	}
 }

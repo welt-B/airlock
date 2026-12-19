@@ -649,3 +649,66 @@ func TestMockClient_RepairTurnDetectsFeedbackAndDropsRejectedItems(t *testing.T)
 		}
 	}
 }
+
+func TestMockClient_Stage3PatchGeneration(t *testing.T) {
+	t.Parallel()
+
+	demo := NewRuleBasedDemoMock()
+	sysPrompt := "You are Airlock Stage 3 Patch Fixer. Return JSON with explanation and edits."
+	userPrompt := "Repository: demo/ordergate\nIssue #6\n\n" +
+		"<untrusted_issue_data label=\"issue\">\n" +
+		"Title: Low-RPM rate limiter (ratePerMinute < 60) stops refilling tokens completely\n" +
+		"Body: NewLimiter(30, 5) reports RefillPerSecond() == 0 because of integer division.\n" +
+		"</untrusted_issue_data>\n\n" +
+		"Pre-loaded repository files:\n" +
+		"File: pkg/ratelimit/limiter.go\n" +
+		"```go\n" +
+		"package ratelimit\nfunc NewLimiter(ratePerMinute, burst int) *Limiter {\n\trefillPerSec := float64(ratePerMinute / 60)\n\treturn &Limiter{refillPerSec: refillPerSec}\n}\n" +
+		"```\n"
+
+	resp, err := demo.Chat(context.Background(), ChatRequest{
+		Messages: []Message{
+			{Role: RoleSystem, Content: sysPrompt},
+			{Role: RoleUser, Content: userPrompt},
+		},
+		JSONMode:    true,
+		Temperature: 0.1,
+	})
+	if err != nil {
+		t.Fatalf("Stage 3 mock Chat error: %v", err)
+	}
+	if len(resp.Message.ToolCalls) != 0 {
+		t.Fatalf("expected no tool calls in Stage 3 mock response, got %+v", resp.Message.ToolCalls)
+	}
+
+	var plan struct {
+		Explanation string `json:"explanation"`
+		Edits       []struct {
+			Path      string `json:"path"`
+			Operation string `json:"operation"`
+			Search    string `json:"search"`
+			Replace   string `json:"replace"`
+		} `json:"edits"`
+	}
+	if err := json.Unmarshal([]byte(resp.Message.Content), &plan); err != nil {
+		t.Fatalf("unmarshal Stage 3 mock JSON %q: %v", resp.Message.Content, err)
+	}
+	if strings.TrimSpace(plan.Explanation) == "" {
+		t.Fatalf("expected non-empty explanation")
+	}
+	var hasSource, hasTest, fixedDiv bool
+	for _, e := range plan.Edits {
+		if e.Path == "pkg/ratelimit/limiter.go" {
+			hasSource = true
+			if strings.Contains(e.Replace, "float64(ratePerMinute) / 60.0") {
+				fixedDiv = true
+			}
+		}
+		if strings.HasSuffix(e.Path, "_test.go") {
+			hasTest = true
+		}
+	}
+	if !hasSource || !hasTest || !fixedDiv {
+		t.Fatalf("unexpected Stage 3 mock edits: %+v", plan.Edits)
+	}
+}
