@@ -95,13 +95,14 @@ sequenceDiagram
     Temp->>GH: Stage 1 PrepareContextActivity (issue, comments, closed issues, labels)
     Temp->>DB: UpsertRun(INVESTIGATING) + incremental RAG index
 
+    Temp->>Agent: Stage 2 RunInvestigationActivity (fenced untrusted input)
     loop Up to MAX_INVESTIGATION_STEPS (default 8)
-        Temp->>Agent: Stage 2 RunInvestigationActivity (fenced untrusted input)
         Agent->>Agent: Read-Tier MCP calls (search_kb, search_code, read_file, git_*)
         Agent->>DB: Append ordered trace_events (tool/LLM/compaction/repair)
     end
 
     Agent-->>Temp: Grounded TriageProposal (validated JSON + observed citations)
+    Note over Temp: Stage 3 (Milestone 2): reserved for sandboxed patch verification
     Temp->>DB: SaveProposal + status=AWAITING_APPROVAL (hitl_gate event)
 
     Note over Temp: Stage 4 HITL Airlock: blocks on Signal<br/>or 72h durable timer (zero compute, 0 writes)
@@ -119,7 +120,7 @@ sequenceDiagram
         Caller->>API: POST /api/runs/{id}/decision (approve)
         API->>Temp: SignalApprovalDecision
         Temp->>Write: Stage 5 ExecuteApprovedWritesActivity (fresh single-use HMAC token/call)
-        Write->>DB: Verify HMAC + claim + payload_sha256; consume nonce atomically
+        Write->>DB: Verify HMAC + claim + payload_sha256 and consume nonce atomically
         Write->>GH: post_issue_comment & add_issue_labels (max 1 attempt, no auto-retry)
         Temp->>DB: Record write_action traces (no raw tokens) + status=COMPLETED
     end
