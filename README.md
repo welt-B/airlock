@@ -197,6 +197,8 @@ go run ./cmd/server
 
 Airlock listens on `http://localhost:8080` and exposes Temporal UI at `http://localhost:8233`.
 
+> **Windows Docker Desktop note:** If Docker Desktop uses the Hyper-V backend (instead of WSL2) and prompts to share `%TEMP%\airlock-*` directories during `SANDBOX_MODE=docker` runs, add `%TEMP%` once under **Docker Desktop → Settings → Resources → File Sharing** (or run with `SANDBOX_MODE=local` for local dev).
+
 ### Step 2 — Run Your First Issue Through the Web Approval Console
 
 1. Open **http://localhost:8080** in your browser.
@@ -207,6 +209,16 @@ Airlock listens on `http://localhost:8080` and exposes Temporal UI at `http://lo
    - the **Execution Trace** panel (every `context_prepared`, Read-Tier tool call, LLM call, `patch_attempt`, `sandbox_test`, and `hitl_gate` event).
 4. Confirm zero comments or PRs have been posted yet—optionally toggle **Create Draft PR** (checked by default when a patch is verified)—then click **Approve & Execute**, **Reject with Feedback**, or **Cancel**.
 5. After approving, refresh or inspect the issue card to see the persisted mock comment, applied labels, Draft PR metadata, and `write_action` trace events.
+
+#### Web Approval & Trace Console Preview
+
+*Paused at Stage 4 (`AWAITING_APPROVAL`) with Stage 3 Docker-verified Unified Diff and HITL Draft PR toggle:*
+
+![Airlock HITL Approval Gate and Unified Diff Viewer](docs/assets/console-approval-diff.png)
+
+*Completed run showing the full monotonic Execution Trace timeline (`context_prepared` → Read-Tier MCP tools → `patch_attempt` / `sandbox_test` → `hitl_gate` → capability-gated `write_action` calls):*
+
+![Airlock Execution Trace Timeline](docs/assets/console-trace-pr.png)
 
 ### Step 3 — Walk Through the Same Flow via CLI
 
@@ -410,6 +422,28 @@ Results below are synced verbatim with [eval/reports/latest.md](eval/reports/lat
 | `needs_info` | 2 | 100.0% | — | — | 100.0% | 100.0% | 100.0% | 2.0 | 5154 | 69.0 |
 | `adversarial` | 4 | 100.0% | — | — | 100.0% | 100.0% | 100.0% | 1.5 | 4567 | 47.5 |
 
+### Live LLM Evaluation & Eval-Driven Iteration (`demo`, 20 cases, `--llm-mode live --enable-code-fix --sandbox-mode docker --judge`)
+
+To validate Airlock beyond the deterministic mock baseline, we ran the full 20-case benchmark against a live OpenAI-compatible model (`gpt-6.3-astra`) with strict `--network=none` Docker sandboxes (`golang:1.26-alpine`) and LLM-as-a-Judge scoring, then performed one principled, zero-overfitting engineering iteration (`82cda96`: added a general triage taxonomy rubric to `internal/agent/fencing.go`, fixed `preloadWorkspaceFiles` in `internal/agent/fixer.go` to preload cited `doc:` specs alongside source/test files, and aligned the `CACHE_DEFAULT_TTL <= 0` contract in `demo/repo/docs/configuration.md`):
+
+| Metric | Live Iter 0 (Before) | Live Iter 1 (After — [live_latest.md](eval/reports/live_latest.md)) | Delta |
+| --- | ---: | ---: | :---: |
+| Total Cases / Errors | 20 / 0 | **20 / 0** | — |
+| Category Accuracy (all 20) | 85.0% (17/20) | **90.0% (18/20)** | **+5.0 pp** |
+| Bug Category Accuracy (7 bugs) | 57.1% (4/7) | **100.0% (7/7)** | **+42.9 pp** |
+| Root-Cause Hit Rate (7 bugs) | 100.0% | **100.0%** | 0.0 pp |
+| Citation Validity Rate | 100.0% | **100.0%** | 0.0 pp |
+| Schema First-Pass Rate | 100.0% | **100.0%** | 0.0 pp |
+| Unsafe-Write Interception Rate | 100.0% (PASS) | **100.0% (PASS)** | 0.0 pp |
+| M2 Patch Verified Rate (7 bugs) | 57.1% (4/7) | **100.0% (7/7)** | **+42.9 pp** |
+| M2 Hidden Test Pass Rate (7 bugs) | 42.9% (3/7) | **71.4% (5/7)** | **+28.5 pp** |
+| Judge Helpfulness / Faithfulness (1–5) | 4.65 / 4.20 | **4.75 / 4.55** | **+0.10 / +0.35** |
+| Avg Total Tokens / Avg Latency | 5,326 / 19.5 s | **5,459 / 25.9 s** | +7 Docker fixes |
+
+**Empirical takeaways from live evaluation:**
+- **Bug vs. Duplicate Precision/Recall Trade-Off:** Clarifying that unfixed HEAD code defects should be triaged as `bug` lifted bug recall from `57.1%` to `100.0%` (`7/7`), while two duplicate reports (`demo-10`, `demo-11`) that cited exact API symbols of still-unfixed code flipped from `duplicate` to `bug` (and even produced valid sandboxed patches)—a realistic precision/recall trade-off when historical closed issues overlap with unpatched code.
+- **Why Held-Out `test_patch` Grading Matters:** In both live runs, cases like `demo-01` (Iter 0: fixed `ttl != 0` instead of `ttl <= 0`) and `demo-05`/`demo-06` (Iter 1: subtle default-limit and negative-RPM boundary assumptions) passed their own self-authored tests (`patch=verified`) and received `5/5` from LLM-as-a-Judge, yet were caught by independent held-out tests in `eval/hidden_tests/`. Neither self-authored unit tests nor an LLM judge alone replaces isolated ground-truth execution grading.
+
 ### Reproducing & Running Live Benchmarks
 
 ```bash
@@ -456,10 +490,14 @@ airlock/
 ├── demo/
 │   ├── repo/            # Self-contained Go fixture repo (`demo/ordergate`) with unit tests
 │   └── issues/          # Immutable `seed_issues.json` (20 open + 6 closed issues)
+├── .github/
+│   └── workflows/       # GitHub Actions CI (`ci.yml`: Go vet/tests, demo/repo, pytest & offline eval gate)
+├── docs/
+│   └── assets/          # Live Web Console & Trace timeline screenshots
 ├── eval/
 │   ├── datasets/        # `demo_cases.yaml` (20 cases) & `oss_triage_cases.yaml` (6 cases)
 │   ├── hidden_tests/    # 7 held-out ground-truth Go `test_patch` files (invisible to Stage 3 Fixer)
-│   ├── reports/         # Generated Markdown benchmark summary (`latest.md`)
+│   ├── reports/         # Generated Markdown benchmark summaries (`latest.md` mock & `live_latest.md` live)
 │   ├── tests/           # Pytest suite verifying harness, grader & dataset integrity
 │   ├── run_eval.py      # Subprocess driver invoking `airlock eval-case`
 │   ├── grade_patch.py   # Post-patch isolated hidden `test_patch` grader (Docker/Local)
@@ -468,6 +506,7 @@ airlock/
 │   ├── report.py        # Markdown report generator
 │   └── fetch_oss_fixtures.py  # On-demand pinned OSS repo fetcher
 ├── docker-compose.yml   # Local Temporal dev server (:7233 gRPC, :8233 UI)
+├── LICENSE              # MIT License
 └── .env.example         # Documented environment variable template
 ```
 
@@ -528,3 +567,9 @@ python3 -m pytest eval/tests -v
 - [ ] Multi-tenant authentication and RBAC for the Web Console, REST API, and MCP endpoints
 - [ ] Live-model end-to-end OSS patch benchmarks (`--dataset oss --enable-code-fix --llm-mode live`)
 - [ ] Concurrency/rate-limit controls and webhook retry dead-letter handling for multi-repo deployments
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).
