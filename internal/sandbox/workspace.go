@@ -48,6 +48,12 @@ func PrepareWorkspace(ctx context.Context, srcRepoPath string) (*Workspace, erro
 		}
 	}()
 
+	// Ensure non-root Docker sandbox containers (--user 65532:65532) can read and
+	// traverse the bind-mounted workspace on POSIX hosts where MkdirTemp uses 0700.
+	if err := os.Chmod(tmpDir, 0o755); err != nil {
+		return nil, fmt.Errorf("sandbox: chmod temp workspace %q: %w", tmpDir, err)
+	}
+
 	if err := copyTreeSkippingGit(absSrc, tmpDir); err != nil {
 		return nil, err
 	}
@@ -106,7 +112,7 @@ func (w *Workspace) Diff(ctx context.Context) (string, error) {
 		"-c", "core.autocrlf=false",
 		"-c", "core.safecrlf=false",
 		"-c", "core.quotepath=false",
-		"diff", "HEAD", "--no-color", "--no-ext-diff",
+		"diff", "HEAD", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/",
 	)
 	if err != nil {
 		return "", fmt.Errorf("sandbox: compute git diff: %w", err)
@@ -202,8 +208,12 @@ func copyTreeSkippingGit(srcRoot, dstRoot string) error {
 		}
 
 		if d.IsDir() {
-			if err := os.MkdirAll(dstPath, info.Mode().Perm()|0o700); err != nil {
+			dirMode := info.Mode().Perm() | 0o755
+			if err := os.MkdirAll(dstPath, dirMode); err != nil {
 				return fmt.Errorf("sandbox: mkdir %q: %w", dstPath, err)
+			}
+			if err := os.Chmod(dstPath, dirMode); err != nil {
+				return fmt.Errorf("sandbox: chmod dir %q: %w", dstPath, err)
 			}
 			return nil
 		}
@@ -225,7 +235,8 @@ func copyFile(src, dst string, perm fs.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return fmt.Errorf("sandbox: mkdir parent for %q: %w", dst, err)
 	}
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, perm|0o600)
+	fileMode := perm.Perm() | 0o644
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, fileMode)
 	if err != nil {
 		return fmt.Errorf("sandbox: create %q: %w", dst, err)
 	}
@@ -233,7 +244,13 @@ func copyFile(src, dst string, perm fs.FileMode) error {
 		_ = out.Close()
 		return fmt.Errorf("sandbox: copy %q to %q: %w", src, dst, err)
 	}
-	return out.Close()
+	if err := out.Close(); err != nil {
+		return fmt.Errorf("sandbox: close %q: %w", dst, err)
+	}
+	if err := os.Chmod(dst, fileMode); err != nil {
+		return fmt.Errorf("sandbox: chmod %q: %w", dst, err)
+	}
+	return nil
 }
 
 func removeDirAllForce(dir string) error {

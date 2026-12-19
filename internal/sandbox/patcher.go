@@ -34,6 +34,8 @@ func (w *Workspace) ApplyEdits(edits []FileEdit) ([]string, error) {
 	}
 
 	pending := make(map[string]plannedWrite, len(edits))
+	canonicalLower := make(map[string]string, len(edits))
+	batchDirs := make(map[string]string, len(edits))
 	touchedSet := make(map[string]struct{}, len(edits))
 
 	// Stage and validate the entire batch in memory first so a later invalid
@@ -46,6 +48,19 @@ func (w *Workspace) ApplyEdits(edits []FileEdit) ([]string, error) {
 		absPath, relSlash, err := resolveSafeWorkspacePath(w.realRoot, edit.Path, edit.Operation)
 		if err != nil {
 			return nil, fmt.Errorf("sandbox: edit[%d]: %w", i, err)
+		}
+
+		relLower := strings.ToLower(relSlash)
+		if prev, exists := canonicalLower[relLower]; exists && prev != relSlash {
+			return nil, fmt.Errorf("sandbox: edit[%d]: case-insensitive path collision between %q and %q", i, relSlash, prev)
+		}
+		if child, isDir := batchDirs[relLower]; isDir {
+			return nil, fmt.Errorf("sandbox: edit[%d]: file %q collides with parent directory of %q", i, relSlash, child)
+		}
+		for dir := path.Dir(relLower); dir != "." && dir != "/"; dir = path.Dir(dir) {
+			if existingFile, isFile := canonicalLower[dir]; isFile {
+				return nil, fmt.Errorf("sandbox: edit[%d]: parent directory %q of %q collides with file %q", i, dir, relSlash, existingFile)
+			}
 		}
 
 		switch edit.Operation {
@@ -122,6 +137,12 @@ func (w *Workspace) ApplyEdits(edits []FileEdit) ([]string, error) {
 			}
 		}
 
+		canonicalLower[relLower] = relSlash
+		for dir := path.Dir(relLower); dir != "." && dir != "/"; dir = path.Dir(dir) {
+			if _, exists := batchDirs[dir]; !exists {
+				batchDirs[dir] = relSlash
+			}
+		}
 		touchedSet[relSlash] = struct{}{}
 	}
 

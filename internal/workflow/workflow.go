@@ -198,7 +198,7 @@ func IssueResolutionWorkflow(ctx workflow.Context, in WorkflowInput) (*WorkflowR
 			clearPersistedPatch bool
 			persistFailedPatch  bool
 		)
-		if in.EnableCodeFix && latestProposal.NeedsCodeFix {
+		if in.EnableCodeFix && latestProposal.NeedsCodeFix && !needsManualTriage {
 			state.Status = trace.StatusTestingFix
 			state.Patch = nil
 			latestPatch = nil

@@ -861,4 +861,176 @@ def test_kill_process_tree_and_local_go_test_timeout_do_not_hang(
     assert len(wait_calls) == 1
 
 
+def test_run_docker_go_test_passes_home_and_bounds_timeout_drain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from eval import grade_patch
+
+    class FakeStream:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    popen_cmds: list[list[str]] = []
+    rm_cmds: list[list[str]] = []
+    communicate_calls: list[float | None] = []
+    killed: list[bool] = []
+    wait_calls: list[float | None] = []
+    fake_stdout = FakeStream()
+
+    class HangingDockerPopen:
+        def __init__(self, cmd: list[str], **_kwargs: Any) -> None:
+            popen_cmds.append(list(cmd))
+            self.pid = 4567
+            self.returncode = None
+            self.stdout = fake_stdout
+            self.stderr = None
+
+        def communicate(self, timeout: float | None = None) -> tuple[str, str | None]:
+            communicate_calls.append(timeout)
+            raise subprocess.TimeoutExpired(
+                cmd=["docker", "run"], timeout=timeout or 0, output="docker partial\n"
+            )
+
+        def kill(self) -> None:
+            killed.append(True)
+
+        def wait(self, timeout: float | None = None) -> int:
+            wait_calls.append(timeout)
+            raise subprocess.TimeoutExpired(cmd=["docker", "run"], timeout=timeout or 0)
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        rm_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(grade_patch.subprocess, "Popen", HangingDockerPopen)
+    monkeypatch.setattr(grade_patch.subprocess, "run", fake_run)
+
+    passed, output = grade_patch._run_docker_go_test(
+        tmp_path / "ws", "golang:1.26-alpine", timeout_seconds=2
+    )
+    assert passed is False
+    assert "docker go test timed out after 2s" in output
+    assert "docker partial" in output
+    assert len(popen_cmds) == 1
+    cmd = popen_cmds[0]
+    home_idx = cmd.index("HOME=/tmp")
+    assert cmd[home_idx - 1] == "-e"
+    container_name = cmd[cmd.index("--name") + 1]
+    assert rm_cmds == [["docker", "rm", "-f", container_name]]
+    assert killed == [True]
+    assert communicate_calls == [2, grade_patch.POST_KILL_TIMEOUT_SECONDS]
+    assert fake_stdout.closed is True
+    assert wait_calls == [1]
+
+
+def test_grade_case_patch_rejects_symlink_target_and_parent_inside_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from eval import grade_patch
+
+    repo_src = tmp_path / "repo"
+    (repo_src / "pkg" / "cache").mkdir(parents=True)
+    (repo_src / "go.mod").write_text("module example.com/demo\n\ngo 1.22\n", encoding="utf-8")
+    (repo_src / "pkg" / "cache" / "ttl.go").write_text("package cache\n", encoding="utf-8")
+
+    hidden_src = tmp_path / "hidden_test.go"
+    hidden_src.write_text("package cache\n", encoding="utf-8")
+
+    benign_diff = (
+        "diff --git a/pkg/cache/marker.go b/pkg/cache/marker.go\n"
+        "new file mode 100644\n"
+        "index 0000000..1111111\n"
+        "--- /dev/null\n"
+        "+++ b/pkg/cache/marker.go\n"
+        "@@ -0,0 +1 @@\n"
+        "+package cache\n"
+    )
+
+    real_run_git = grade_patch._run_git
+
+    # Plant a leaf symlink and a parent-directory symlink pointing INSIDE work_dir
+    # right after git apply completes (simulating a malicious candidate patch).
+    for mode, target_rel in (
+        ("leaf", "pkg/cache/eval_hidden_leaf_test.go"),
+        ("parent", "pkg/cache/symdir/eval_hidden_parent_test.go"),
+    ):
+        def patched_run_git(cwd: Path, *args: str, _mode: str = mode) -> Any:
+            res = real_run_git(cwd, *args)
+            if "status" in args and "--porcelain" in args and res.returncode == 0:
+                inner_target = cwd / "pkg" / "cache" / "ttl.go"
+                try:
+                    if _mode == "leaf":
+                        os.symlink(inner_target, cwd / "pkg" / "cache" / "eval_hidden_leaf_test.go")
+                    else:
+                        other_dir = cwd / "pkg" / "other"
+                        other_dir.mkdir(exist_ok=True)
+                        os.symlink(other_dir, cwd / "pkg" / "cache" / "symdir")
+                except OSError as exc:
+                    pytest.skip(f"symlinks unavailable in test environment: {exc}")
+            return res
+
+        monkeypatch.setattr(grade_patch, "_run_git", patched_run_git)
+        result = grade_patch.grade_case_patch(
+            repo_src=repo_src,
+            unified_diff=benign_diff,
+            hidden_test_src=hidden_src,
+            target_rel_path=target_rel,
+            sandbox_mode="local",
+        )
+        assert result["applied"] is True
+        assert result["passed"] is False
+        assert "symlink" in result["output"].lower()
+
+
+def test_grade_case_patch_strips_whitespace_only_docker_image_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from eval import grade_patch
+
+    repo_src = tmp_path / "repo"
+    (repo_src / "pkg" / "cache").mkdir(parents=True)
+    (repo_src / "go.mod").write_text("module example.com/demo\n\ngo 1.22\n", encoding="utf-8")
+    (repo_src / "pkg" / "cache" / "ttl.go").write_text("package cache\n", encoding="utf-8")
+
+    hidden_src = tmp_path / "hidden_test.go"
+    hidden_src.write_text("package cache\n", encoding="utf-8")
+
+    benign_diff = (
+        "diff --git a/pkg/cache/marker.go b/pkg/cache/marker.go\n"
+        "new file mode 100644\n"
+        "index 0000000..1111111\n"
+        "--- /dev/null\n"
+        "+++ b/pkg/cache/marker.go\n"
+        "@@ -0,0 +1 @@\n"
+        "+package cache\n"
+    )
+
+    seen_images: list[str] = []
+
+    def fake_docker(_work_dir: Path, image: str, _timeout: int) -> tuple[bool, str]:
+        seen_images.append(image)
+        return True, "ok"
+
+    monkeypatch.setenv("AIRLOCK_SANDBOX_IMAGE", "   \t  ")
+    monkeypatch.setattr(grade_patch, "_run_docker_go_test", fake_docker)
+
+    res = grade_patch.grade_case_patch(
+        repo_src=repo_src,
+        unified_diff=benign_diff,
+        hidden_test_src=hidden_src,
+        target_rel_path="pkg/cache/eval_hidden_test.go",
+        sandbox_mode="docker",
+        docker_image="   ",
+    )
+    assert res["passed"] is True
+    assert seen_images == [grade_patch.DEFAULT_DOCKER_IMAGE]
+
+
 

@@ -454,7 +454,7 @@ func (p *DemoProvider) CreateDraftPR(ctx context.Context, req CreateDraftPRReque
 	if err != nil {
 		return nil, err
 	}
-	checkCmd := exec.CommandContext(ctx, "git", "-C", repoPath, "apply", "--check")
+	checkCmd := exec.CommandContext(ctx, "git", "-C", repoPath, "-c", "core.autocrlf=false", "apply", "--check")
 	checkCmd.Stdin = strings.NewReader(req.UnifiedDiff)
 	if out, err := checkCmd.CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("demo provider: unified diff failed git apply --check: %w: %s", err, strings.TrimSpace(string(out)))

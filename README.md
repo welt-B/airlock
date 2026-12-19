@@ -200,7 +200,7 @@ Airlock listens on `http://localhost:8080` and exposes Temporal UI at `http://lo
 ### Step 2 — Run Your First Issue Through the Web Approval Console
 
 1. Open **http://localhost:8080** in your browser.
-2. Select **`demo/ordergate #1`** (*Cache entries with `ttl == 0` expire immediately*) and click trigger (enable Stage 3 via `ENABLE_CODE_FIX=true` or the CLI `--enable-code-fix` flag to generate and verify a code patch).
+2. Select **`demo/ordergate #1`** (*Cache entries with `ttl == 0` expire immediately*) and click trigger (check **Enable Sandboxed Code Fix**—or set `ENABLE_CODE_FIX=true` / pass CLI `--enable-code-fix`—to generate and verify a code patch).
 3. Watch the run move through `INVESTIGATING` → `TESTING_FIX` (when enabled) → `AWAITING_APPROVAL`. Inspect:
    - the **Triage Proposal** (category, summary, clickable citation chips, suggested labels, draft comment),
    - the **Sandboxed Code Fix** card (status, runner backend, attempt-count badges, HTML-escaped unified diff viewer, and collapsible `Sandbox go test output`), and
@@ -476,9 +476,9 @@ airlock/
 On Windows PowerShell:
 
 ```powershell
-# Go vet & full runtime/CLI tests (pure Go, zero CGO; excludes eval/hidden_tests/ multi-package test_patch files)
-$env:CGO_ENABLED = '0'; go vet ./cmd/... ./internal/...
-$env:CGO_ENABLED = '0'; go test -count=1 ./cmd/... ./internal/...
+# Go vet & full runtime/CLI tests (pure Go, zero CGO)
+$env:CGO_ENABLED = '0'; go vet ./...
+$env:CGO_ENABLED = '0'; go test -count=1 ./...
 
 # Demo fixture repository tests (preserve existing GOTOOLCHAIN after returning)
 $prev = $env:GOTOOLCHAIN; $env:GOTOOLCHAIN = 'local'; Push-Location demo/repo; go test -count=1 ./...; $rc = $LASTEXITCODE; Pop-Location; $env:GOTOOLCHAIN = $prev; if ($rc -ne 0) { exit $rc }
@@ -490,9 +490,9 @@ python -m pytest eval/tests -v
 On Linux / macOS (`bash` / `zsh`):
 
 ```bash
-# Go vet & full runtime/CLI tests (pure Go, zero CGO; excludes eval/hidden_tests/ multi-package test_patch files)
-CGO_ENABLED=0 go vet ./cmd/... ./internal/...
-CGO_ENABLED=0 go test -count=1 ./cmd/... ./internal/...
+# Go vet & full runtime/CLI tests (pure Go, zero CGO)
+CGO_ENABLED=0 go vet ./...
+CGO_ENABLED=0 go test -count=1 ./...
 
 # Demo fixture repository tests (subshell keeps GOTOOLCHAIN scoped)
 (cd demo/repo && GOTOOLCHAIN=local go test -count=1 ./...)

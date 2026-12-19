@@ -16,6 +16,7 @@ import re
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 from pathlib import Path
@@ -200,6 +201,45 @@ def _kill_process_tree(pid: int) -> None:
             pass
 
 
+def _drain_after_kill(proc: subprocess.Popen[str]) -> str:
+    try:
+        partial, _ = proc.communicate(timeout=POST_KILL_TIMEOUT_SECONDS)
+        return partial or ""
+    except subprocess.TimeoutExpired:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        try:
+            proc.wait(timeout=1)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        return ""
+
+
+def _ensure_world_readable_tree(root: Path) -> None:
+    """Ensure copied workspace files/dirs are readable by uid 65532 in Docker on POSIX."""
+    if not root.is_symlink():
+        root_mode = stat.S_IMODE(os.lstat(root).st_mode) | 0o755
+        os.chmod(root, root_mode)
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        base = Path(dirpath)
+        for name in dirnames:
+            p = base / name
+            if p.is_symlink():
+                continue
+            mode = stat.S_IMODE(os.lstat(p).st_mode) | 0o755
+            os.chmod(p, mode)
+        for name in filenames:
+            p = base / name
+            if p.is_symlink():
+                continue
+            mode = stat.S_IMODE(os.lstat(p).st_mode) | 0o644
+            os.chmod(p, mode)
+
+
 def _run_local_go_test(work_dir: Path, cache_root: Path, timeout_seconds: int) -> tuple[bool, str]:
     go_cache_dir = cache_root / "gocache"
     go_tmp_dir = cache_root / "gotmp"
@@ -226,21 +266,8 @@ def _run_local_go_test(work_dir: Path, cache_root: Path, timeout_seconds: int) -
             proc.kill()
         except OSError:
             pass
-        try:
-            partial, _ = proc.communicate(timeout=POST_KILL_TIMEOUT_SECONDS)
-        except subprocess.TimeoutExpired:
-            partial = ""
-            for stream in (proc.stdout, proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
-            try:
-                proc.wait(timeout=1)
-            except (subprocess.TimeoutExpired, OSError):
-                pass
-        text = (exc.output or "") + (partial or "")
+        partial = _drain_after_kill(proc)
+        text = (exc.output or "") + partial
         return False, _truncate_output(f"go test timed out after {timeout_seconds}s\n{text}")
 
 
@@ -263,6 +290,8 @@ def _run_docker_go_test(work_dir: Path, docker_image: str, timeout_seconds: int)
         "/gocache:rw,size=256m",
         "--user",
         "65532:65532",
+        "-e",
+        "HOME=/tmp",
         "-e",
         "GOCACHE=/gocache",
         "-e",
@@ -304,9 +333,12 @@ def _run_docker_go_test(work_dir: Path, docker_image: str, timeout_seconds: int)
             )
         except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
             pass
-        proc.kill()
-        partial, _ = proc.communicate()
-        text = (exc.output or "") + (partial or "")
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        partial = _drain_after_kill(proc)
+        text = (exc.output or "") + partial
         return False, _truncate_output(f"docker go test timed out after {timeout_seconds}s\n{text}")
 
 
@@ -368,7 +400,11 @@ def grade_case_patch(
             "backend": backend,
         }
 
-    image = (docker_image or os.environ.get("AIRLOCK_SANDBOX_IMAGE") or DEFAULT_DOCKER_IMAGE).strip()
+    image = (
+        (docker_image or "").strip()
+        or os.environ.get("AIRLOCK_SANDBOX_IMAGE", "").strip()
+        or DEFAULT_DOCKER_IMAGE
+    )
     outer_tmp = Path(tempfile.mkdtemp(prefix="airlock-grade-"))
     try:
         work_dir = outer_tmp / "workspace"
@@ -422,6 +458,16 @@ def grade_case_patch(
 
         # Inject the held-out ground-truth test strictly *after* patching so candidate diffs cannot tamper with it.
         work_root = work_dir.resolve()
+        cur = work_dir
+        for part in target_rel_path.split("/"):
+            cur = cur / part
+            if cur.is_symlink():
+                return {
+                    "applied": True,
+                    "passed": False,
+                    "output": f"rejected symlink component in hidden test target: {target_rel_path}",
+                    "backend": backend,
+                }
         target_path = (work_dir / target_rel_path).resolve()
         if not target_path.is_relative_to(work_root):
             return {
@@ -432,6 +478,7 @@ def grade_case_patch(
             }
         target_path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(hidden_test_src, target_path)
+        _ensure_world_readable_tree(work_dir)
 
         if backend == "docker":
             passed, output = _run_docker_go_test(work_dir, image, timeout_seconds)

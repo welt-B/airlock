@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -131,6 +130,15 @@ func (r *DockerRunner) RunTests(ctx context.Context, workspaceDir string, packag
 	if err != nil {
 		return nil, err
 	}
+	if err := validateDockerFlagValue("image", r.cfg.Image); err != nil {
+		return nil, err
+	}
+	if err := validateDockerFlagValue("cpus", r.cfg.CPUs); err != nil {
+		return nil, err
+	}
+	if err := validateDockerFlagValue("memory", r.cfg.Memory); err != nil {
+		return nil, err
+	}
 
 	containerName, err := generateContainerName()
 	if err != nil {
@@ -149,6 +157,7 @@ func (r *DockerRunner) RunTests(ctx context.Context, workspaceDir string, packag
 		"--tmpfs", "/tmp:rw,exec,size=256m",
 		"--tmpfs", "/gocache:rw,size=256m",
 		"--user", "65532:65532",
+		"-e", "HOME=/tmp",
 		"-e", "GOCACHE=/gocache",
 		"-e", "GOTOOLCHAIN=local",
 		"-e", "CGO_ENABLED=0",
@@ -210,7 +219,10 @@ func (r *DockerRunner) RunTests(ctx context.Context, workspaceDir string, packag
 		return res, nil
 	}
 	if canceled {
-		return res, runCtx.Err()
+		if err := runCtx.Err(); err != nil {
+			return res, err
+		}
+		return res, context.Canceled
 	}
 	if runErr != nil && exitCode <= 0 {
 		return res, fmt.Errorf("sandbox: run docker test: %w", runErr)
@@ -288,6 +300,7 @@ func (r *LocalProcessRunner) RunTests(ctx context.Context, workspaceDir string, 
 	cmd := exec.CommandContext(runCtx, "go", cmdArgs...)
 	cmd.Dir = absWorkspace
 	cmd.Env = buildLocalRunnerEnv(goCacheDir, goTmpDir)
+	configureProcessGroup(cmd)
 	cmd.WaitDelay = localWaitDelay
 	cmd.Cancel = func() error {
 		return killProcessTree(cmd.Process)
@@ -322,7 +335,10 @@ func (r *LocalProcessRunner) RunTests(ctx context.Context, workspaceDir string, 
 		return res, nil
 	}
 	if canceled {
-		return res, runCtx.Err()
+		if err := runCtx.Err(); err != nil {
+			return res, err
+		}
+		return res, context.Canceled
 	}
 	if runErr != nil && exitCode <= 0 {
 		return res, fmt.Errorf("sandbox: run local go test: %w", runErr)
@@ -385,6 +401,19 @@ func normalizePackages(packages []string) ([]string, error) {
 		normalized = append(normalized, pkg)
 	}
 	return normalized, nil
+}
+
+func validateDockerFlagValue(field, raw string) error {
+	if raw == "" {
+		return fmt.Errorf("sandbox: docker %s must not be empty", field)
+	}
+	if strings.HasPrefix(raw, "-") {
+		return fmt.Errorf("sandbox: docker %s %q must not start with '-'", field, raw)
+	}
+	if strings.ContainsAny(raw, " \t\r\n\x00") {
+		return fmt.Errorf("sandbox: docker %s %q must not contain whitespace or NUL", field, raw)
+	}
+	return nil
 }
 
 func generateContainerName() (string, error) {
@@ -455,21 +484,6 @@ func extractExitCode(err error) int {
 		return exitErr.ExitCode()
 	}
 	return -1
-}
-
-func killProcessTree(proc *os.Process) error {
-	if proc == nil {
-		return os.ErrProcessDone
-	}
-	if runtime.GOOS == "windows" {
-		killCtx, cancel := context.WithTimeout(context.Background(), processKillTimeout)
-		defer cancel()
-		cmd := exec.CommandContext(killCtx, "taskkill", "/T", "/F", "/PID", strconv.Itoa(proc.Pid))
-		if err := cmd.Run(); err == nil {
-			return nil
-		}
-	}
-	return proc.Kill()
 }
 
 // limitedOutputWriter bounds memory while retaining head and tail segments of

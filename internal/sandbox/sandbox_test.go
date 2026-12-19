@@ -338,6 +338,78 @@ func TestApplyEdits_RejectsTraversalGitGoModAndAmbiguousMatches(t *testing.T) {
 	}
 }
 
+func TestApplyEdits_RejectsCaseInsensitiveAndFileDirCollisions(t *testing.T) {
+	ctx := context.Background()
+	srcDir := initFixtureRepo(t, map[string]string{
+		"go.mod": "module example.com/demo\n\ngo 1.26\n",
+	})
+	ws, err := PrepareWorkspace(ctx, srcDir)
+	if err != nil {
+		t.Fatalf("PrepareWorkspace: %v", err)
+	}
+	defer ws.Close()
+
+	cases := []struct {
+		name          string
+		edits         []FileEdit
+		wantErrSubstr string
+		checkAbsent   []string
+	}{
+		{
+			name: "case_insensitive_file_collision",
+			edits: []FileEdit{
+				{Path: "pkg/Case.go", Operation: EditOpCreate, Replace: "package pkg\n"},
+				{Path: "pkg/case.go", Operation: EditOpCreate, Replace: "package pkg\n"},
+			},
+			wantErrSubstr: "case-insensitive path collision",
+			checkAbsent:   []string{"pkg/Case.go", "pkg/case.go"},
+		},
+		{
+			name: "file_before_child_dir_collision",
+			edits: []FileEdit{
+				{Path: "pkg/foo", Operation: EditOpCreate, Replace: "file\n"},
+				{Path: "pkg/foo/bar.go", Operation: EditOpCreate, Replace: "package foo\n"},
+			},
+			wantErrSubstr: "collides with file",
+			checkAbsent:   []string{"pkg/foo", "pkg/foo/bar.go"},
+		},
+		{
+			name: "child_dir_before_file_collision",
+			edits: []FileEdit{
+				{Path: "pkg/bar/baz.go", Operation: EditOpCreate, Replace: "package bar\n"},
+				{Path: "pkg/bar", Operation: EditOpCreate, Replace: "file\n"},
+			},
+			wantErrSubstr: "collides with parent directory",
+			checkAbsent:   []string{"pkg/bar", "pkg/bar/baz.go"},
+		},
+		{
+			name: "case_insensitive_file_dir_collision",
+			edits: []FileEdit{
+				{Path: "pkg/NewDir/file.go", Operation: EditOpCreate, Replace: "package newdir\n"},
+				{Path: "pkg/newdir", Operation: EditOpCreate, Replace: "file\n"},
+			},
+			wantErrSubstr: "collides with parent directory",
+			checkAbsent:   []string{"pkg/NewDir/file.go", "pkg/newdir"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ws.ApplyEdits(tc.edits); err == nil {
+				t.Fatalf("expected ApplyEdits(%s) to fail, got nil", tc.name)
+			} else if !strings.Contains(err.Error(), tc.wantErrSubstr) {
+				t.Fatalf("ApplyEdits(%s) error = %q, want substring %q", tc.name, err.Error(), tc.wantErrSubstr)
+			}
+			for _, rel := range tc.checkAbsent {
+				full := filepath.Join(ws.Dir(), filepath.FromSlash(rel))
+				if _, err := os.Lstat(full); !os.IsNotExist(err) {
+					t.Fatalf("expected %q not to be written after rejected batch (err=%v)", rel, err)
+				}
+			}
+		})
+	}
+}
+
 func TestPrepareWorkspace_HandlesUncommittedSourceState(t *testing.T) {
 	ctx := context.Background()
 	srcDir := initFixtureRepo(t, map[string]string{
@@ -426,6 +498,7 @@ func TestDockerRunner_BuildsHardenedArgsAndKillsContainerOnTimeout(t *testing.T)
 			"--tmpfs", "/tmp:rw,exec,size=256m",
 			"--tmpfs", "/gocache:rw,size=256m",
 			"--user", "65532:65532",
+			"-e", "HOME=/tmp",
 			"-e", "GOCACHE=/gocache",
 			"-e", "GOTOOLCHAIN=local",
 			"-e", "CGO_ENABLED=0",
@@ -536,6 +609,54 @@ func TestDockerRunner_BuildsHardenedArgsAndKillsContainerOnTimeout(t *testing.T)
 		}
 		if killCall.ctxErr != nil || !killCall.hasDeadline {
 			t.Fatalf("cleanup call must run with a fresh bounded context: err=%v hasDeadline=%v", killCall.ctxErr, killCall.hasDeadline)
+		}
+	})
+
+	t.Run("rejects_docker_flag_injection", func(t *testing.T) {
+		called := false
+		badConfigs := []DockerRunnerConfig{
+			{Image: "-v /:/host"},
+			{Image: "--privileged"},
+			{Image: "golang:1.26 --rm"},
+			{CPUs: "--privileged"},
+			{CPUs: "1 2"},
+			{Memory: "-m"},
+			{Memory: "512m --network=host"},
+		}
+		for _, cfg := range badConfigs {
+			runner := NewDockerRunner(cfg)
+			runner.execFn = func(_ context.Context, _ string, _ ...string) ([]byte, int, error) {
+				called = true
+				return nil, 0, nil
+			}
+			if _, err := runner.RunTests(context.Background(), wsDir, "./..."); err == nil {
+				t.Errorf("expected flag-injection error for config %+v, got nil", cfg)
+			}
+		}
+		if called {
+			t.Fatal("execFn must not be called when docker flag validation fails")
+		}
+	})
+
+	t.Run("canceled_error_returned_when_runctx_active", func(t *testing.T) {
+		var calls [][]string
+		runner := NewDockerRunner(DockerRunnerConfig{Timeout: 5 * time.Second})
+		runner.execFn = func(_ context.Context, _ string, args ...string) ([]byte, int, error) {
+			calls = append(calls, append([]string(nil), args...))
+			if len(args) > 0 && args[0] == "run" {
+				return []byte("interrupted"), -1, context.Canceled
+			}
+			return []byte("removed"), 0, nil
+		}
+		res, err := runner.RunTests(context.Background(), wsDir, "./...")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled even when runCtx is active, got err=%v res=%+v", err, res)
+		}
+		if res == nil || res.Passed {
+			t.Fatalf("expected non-passing result on cancel, got %+v", res)
+		}
+		if len(calls) != 2 || calls[1][0] != "rm" {
+			t.Fatalf("expected docker rm -f cleanup call after cancel, got %v", calls)
 		}
 	})
 

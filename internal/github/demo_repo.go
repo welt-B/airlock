@@ -123,8 +123,14 @@ func EnsureDemoRepo(fixtureDir, runtimeRepoDir string) error {
 		}
 	}()
 
-	if err := runGit(stagingDir, nil, "init", "-b", "main"); err != nil {
+	if err := runGit(stagingDir, nil, "-c", "core.autocrlf=false", "init", "-b", "main"); err != nil {
 		return fmt.Errorf("demo repo: git init: %w", err)
+	}
+	if err := runGit(stagingDir, nil, "config", "core.autocrlf", "false"); err != nil {
+		return fmt.Errorf("demo repo: git config core.autocrlf=false: %w", err)
+	}
+	if err := runGit(stagingDir, nil, "config", "core.safecrlf", "false"); err != nil {
+		return fmt.Errorf("demo repo: git config core.safecrlf=false: %w", err)
 	}
 
 	copied := make(map[string]bool)

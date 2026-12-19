@@ -13,6 +13,8 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"github.com/airlock-dev/airlock/internal/agent"
 	"github.com/airlock-dev/airlock/internal/github"
 	"github.com/airlock-dev/airlock/internal/llm"
@@ -1189,5 +1191,96 @@ func TestWorkflow_ExternalCancelWorkflowTerminatesCleanlyWithZeroWrites(t *testi
 	}
 	if run.Status != trace.StatusCancelled {
 		t.Fatalf("persisted status = %q, want CANCELLED", run.Status)
+	}
+}
+
+type manualTriageStubActivities struct {
+	*Activities
+}
+
+func (s *manualTriageStubActivities) RunInvestigationActivity(_ context.Context, _ RunInvestigationInput) (*agent.InvestigationResult, error) {
+	return &agent.InvestigationResult{
+		Proposal: agent.TriageProposal{
+			Category:        "bug",
+			Summary:         "Escalated proposal that still carries NeedsCodeFix=true.",
+			Citations:       []string{"file:pkg/cache/ttl.go:50"},
+			SuggestedLabels: []string{"bug"},
+			DraftComment:    "Needs manual triage.",
+			NeedsCodeFix:    true,
+		},
+		NeedsManualTriage: true,
+		StepsUsed:         1,
+	}, nil
+}
+
+func TestWorkflow_SkipsStage3WhenNeedsManualTriageEvenIfNeedsCodeFixTrue(t *testing.T) {
+	h := newWorkflowTestHarness(t)
+	runner := &countingPassRunner{}
+	mockLLM := llm.NewRuleBasedDemoMock()
+	fixer := agent.NewFixer(mockLLM, runner, h.trace)
+	acts := &manualTriageStubActivities{
+		Activities: h.activitiesWithFixer(mockLLM, fixer),
+	}
+
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	env.SetTestTimeout(30 * time.Second)
+	env.RegisterWorkflow(IssueResolutionWorkflow)
+	env.RegisterActivity(acts)
+
+	var snapAtAirlock WorkflowStateSnapshot
+	registerWhenAwaiting(t, env, func(snap WorkflowStateSnapshot) {
+		snapAtAirlock = snap
+		env.SignalWorkflow(SignalApprovalDecision, ApprovalDecision{
+			Action:   ActionCancel,
+			Reviewer: "reviewer-eve",
+		})
+	})
+
+	env.ExecuteWorkflow(IssueResolutionWorkflow, WorkflowInput{
+		Repo:          github.DemoRepoName,
+		IssueNumber:   1,
+		EnableCodeFix: true,
+	})
+
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	if !snapAtAirlock.NeedsManualTriage {
+		t.Fatalf("expected NeedsManualTriage=true at gate")
+	}
+	if snapAtAirlock.Patch != nil {
+		t.Fatalf("expected nil Patch when NeedsManualTriage=true, got %+v", snapAtAirlock.Patch)
+	}
+	if got := runner.count(); got != 0 {
+		t.Fatalf("expected Stage 3 runner NOT to execute when NeedsManualTriage=true, got %d calls", got)
+	}
+}
+
+func TestFinalizeDraftPROutput_PopulatesFallbackAndWarningOnDecodeError(t *testing.T) {
+	malformed := &sdkmcp.CallToolResult{
+		Content: []sdkmcp.Content{
+			&sdkmcp.TextContent{Text: "{not valid json"},
+		},
+	}
+	prOut, warning := finalizeDraftPROutput(malformed, "Fix #1: cache ttl", "airlock/issue-1", "main")
+	if warning == "" {
+		t.Fatal("expected non-empty decode warning for malformed MCP tool output")
+	}
+	if prOut.Title != "Fix #1: cache ttl" || prOut.HeadBranch != "airlock/issue-1" || prOut.BaseBranch != "main" || !prOut.Draft {
+		t.Fatalf("unexpected fallback CreateDraftPROutput: %+v", prOut)
+	}
+
+	valid := &sdkmcp.CallToolResult{
+		Content: []sdkmcp.Content{
+			&sdkmcp.TextContent{Text: `{"number":7,"title":"Custom","head_branch":"b","base_branch":"main","html_url":"demo://x/pull/7","draft":true}`},
+		},
+	}
+	prOut, warning = finalizeDraftPROutput(valid, "Fallback", "fb", "main")
+	if warning != "" {
+		t.Fatalf("expected empty warning for valid output, got %q", warning)
+	}
+	if prOut.Number != 7 || prOut.HTMLURL != "demo://x/pull/7" || prOut.Title != "Custom" {
+		t.Fatalf("unexpected decoded CreateDraftPROutput: %+v", prOut)
 	}
 }

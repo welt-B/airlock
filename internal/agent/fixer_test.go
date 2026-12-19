@@ -409,6 +409,79 @@ func TestPreloadWorkspaceFiles_MissingCompanionsDoNotConsumeSlots(t *testing.T) 
 	}
 }
 
+func TestParseAndValidatePatchPlan_RejectsNoOpReplaceEdits(t *testing.T) {
+	cases := []struct {
+		name  string
+		edits []sandbox.FileEdit
+	}{
+		{
+			name: "noop_source_edit_with_new_test",
+			edits: []sandbox.FileEdit{
+				{
+					Path:      "pkg/cache/ttl.go",
+					Operation: sandbox.EditOpReplace,
+					Search:    "expiresAt := c.now().Add(ttl)",
+					Replace:   "expiresAt := c.now().Add(ttl)",
+				},
+				{
+					Path:      "pkg/cache/repro_noop_test.go",
+					Operation: sandbox.EditOpCreate,
+					Replace:   "package cache\nimport \"testing\"\nfunc TestNoop(t *testing.T) {}\n",
+				},
+			},
+		},
+		{
+			name: "crlf_normalized_noop_source_edit_with_new_test",
+			edits: []sandbox.FileEdit{
+				{
+					Path:      "pkg/cache/ttl.go",
+					Operation: sandbox.EditOpReplace,
+					Search:    "a := 1\r\nb := 2",
+					Replace:   "a := 1\nb := 2",
+				},
+				{
+					Path:      "pkg/cache/repro_noop_test.go",
+					Operation: sandbox.EditOpCreate,
+					Replace:   "package cache\nimport \"testing\"\nfunc TestNoop(t *testing.T) {}\n",
+				},
+			},
+		},
+		{
+			name: "real_source_edit_with_noop_test_edit",
+			edits: []sandbox.FileEdit{
+				{
+					Path:      "pkg/cache/ttl.go",
+					Operation: sandbox.EditOpReplace,
+					Search:    "expiresAt := c.now().Add(ttl)",
+					Replace:   "var expiresAt time.Time\nif ttl > 0 { expiresAt = c.now().Add(ttl) }",
+				},
+				{
+					Path:      "pkg/cache/ttl_test.go",
+					Operation: sandbox.EditOpReplace,
+					Search:    "func TestCache_Delete(t *testing.T) {",
+					Replace:   "func TestCache_Delete(t *testing.T) {",
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := mustJSON(map[string]any{
+				"explanation": "attempted no-op edit",
+				"edits":       tc.edits,
+			})
+			_, err := parseAndValidatePatchPlan(raw)
+			if err == nil {
+				t.Fatalf("expected parseAndValidatePatchPlan to reject %s, got nil", tc.name)
+			}
+			if !strings.Contains(err.Error(), "no-op replace edit") {
+				t.Fatalf("unexpected error for %s: %v", tc.name, err)
+			}
+		})
+	}
+}
+
 type recordingChatClient struct {
 	inner  llm.ChatClient
 	onChat func(req llm.ChatRequest)

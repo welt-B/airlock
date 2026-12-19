@@ -340,13 +340,13 @@ func (g *GitHubProvider) CreateDraftPR(ctx context.Context, req CreateDraftPRReq
 
 	workDir := filepath.Join(tmpRoot, "work")
 	remoteURL := g.cloneURL(owner, name)
-	if err := g.runGitCtx(ctx, "clone", "--depth", "50", "--branch", baseBranch, remoteURL, workDir); err != nil {
+	if err := g.runGitCtx(ctx, "-c", "core.autocrlf=false", "clone", "--depth", "50", "--branch", baseBranch, remoteURL, workDir); err != nil {
 		return nil, fmt.Errorf("github: git clone %s (%s): %w", req.Repo, baseBranch, err)
 	}
 	if err := g.runGitCtx(ctx, "-C", workDir, "checkout", "-b", req.HeadBranch); err != nil {
 		return nil, fmt.Errorf("github: git checkout -b %s: %w", req.HeadBranch, err)
 	}
-	if err := g.runGitInputCtx(ctx, req.UnifiedDiff, "-C", workDir, "apply"); err != nil {
+	if err := g.runGitInputCtx(ctx, req.UnifiedDiff, "-C", workDir, "-c", "core.autocrlf=false", "apply"); err != nil {
 		return nil, fmt.Errorf("github: git apply unified diff: %w", err)
 	}
 	if err := g.runGitCtx(ctx, "-C", workDir, "add", "-A"); err != nil {

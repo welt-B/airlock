@@ -521,13 +521,12 @@ func (a *Activities) ExecuteApprovedWritesActivity(ctx context.Context, in Execu
 			return nil, err
 		}
 
-		var prOut mcp.CreateDraftPROutput
-		_ = decodeMCPToolOutput(res, &prOut)
+		prOut, decodeWarning := finalizeDraftPROutput(res, prTitle, headBranch, baseBranch)
 		out.DraftPRCreated = true
 		out.DraftPRNumber = prOut.Number
 		out.DraftPRURL = prOut.HTMLURL
 
-		if err := a.recordWriteEvent(ctx, in.WorkflowID, mcp.ActionCreateDraftPR, map[string]any{
+		eventInput := map[string]any{
 			"workflow_id":    in.WorkflowID,
 			"repo":           in.Repo,
 			"issue_number":   in.IssueNumber,
@@ -536,7 +535,11 @@ func (a *Activities) ExecuteApprovedWritesActivity(ctx context.Context, in Execu
 			"base_branch":    baseBranch,
 			"diff_sha256":    diffSHA,
 			"payload_sha256": payloadHash,
-		}, prOut); err != nil {
+		}
+		if decodeWarning != "" {
+			eventInput["decode_warning"] = decodeWarning
+		}
+		if err := a.recordWriteEvent(ctx, in.WorkflowID, mcp.ActionCreateDraftPR, eventInput, prOut); err != nil {
 			return nil, err
 		}
 	}
@@ -622,6 +625,25 @@ func checkMCPToolResult(toolName string, res *sdkmcp.CallToolResult, callErr err
 		return fmt.Errorf("execute writes: %s rejected: %s", toolName, msg)
 	}
 	return nil
+}
+
+func finalizeDraftPROutput(res *sdkmcp.CallToolResult, title, headBranch, baseBranch string) (mcp.CreateDraftPROutput, string) {
+	var prOut mcp.CreateDraftPROutput
+	decodeWarning := ""
+	if err := decodeMCPToolOutput(res, &prOut); err != nil {
+		decodeWarning = err.Error()
+		if strings.TrimSpace(prOut.Title) == "" {
+			prOut.Title = title
+		}
+		if strings.TrimSpace(prOut.HeadBranch) == "" {
+			prOut.HeadBranch = headBranch
+		}
+		if strings.TrimSpace(prOut.BaseBranch) == "" {
+			prOut.BaseBranch = baseBranch
+		}
+		prOut.Draft = true
+	}
+	return prOut, decodeWarning
 }
 
 func decodeMCPToolOutput(res *sdkmcp.CallToolResult, target any) error {

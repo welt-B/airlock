@@ -1049,6 +1049,7 @@ func setupTempGitRepo(t *testing.T) (repoPath string, firstSHA string) {
 	writeTestFile(t, filepath.Join(repoPath, "large.txt"), large)
 
 	runGitTest(t, repoPath, "init", "-b", "main")
+	runGitTest(t, repoPath, "config", "core.autocrlf", "false")
 	runGitTest(t, repoPath, "add", "pkg/cache/ttl.go", "docs/runbook.md")
 	runGitTest(t, repoPath,
 		"-c", "user.name=tester",

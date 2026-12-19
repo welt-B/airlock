@@ -408,6 +408,13 @@ func parseAndValidatePatchPlan(raw string) (*patchPlanPayload, error) {
 		if edit.Operation != sandbox.EditOpReplace && edit.Operation != sandbox.EditOpCreate {
 			return nil, fmt.Errorf("edit[%d]: unsupported operation %q", i, edit.Operation)
 		}
+		if edit.Operation == sandbox.EditOpReplace {
+			normSearch := strings.ReplaceAll(edit.Search, "\r\n", "\n")
+			normReplace := strings.ReplaceAll(edit.Replace, "\r\n", "\n")
+			if normSearch == normReplace {
+				return nil, fmt.Errorf("edit[%d]: no-op replace edit (search equals replace) on %q", i, p)
+			}
+		}
 		norm := strings.ToLower(strings.ReplaceAll(p, `\`, "/"))
 		if strings.HasSuffix(norm, "_test.go") {
 			hasTestGo = true
