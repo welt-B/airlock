@@ -50,7 +50,7 @@ jobs:
       - name: Python eval harness tests (incl. negative hidden-test baseline)
         run: python -m pytest eval/tests -v
 
-      - name: Deterministic 20-case M1+M2 offline benchmark smoke gate
+      - name: Deterministic 20-case offline benchmark smoke gate
         env:
           CGO_ENABLED: "0"
         run: python eval/run_eval.py --dataset demo --llm-mode mock --enable-code-fix --sandbox-mode local --report-out /tmp/ci-eval.md

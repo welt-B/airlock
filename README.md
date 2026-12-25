@@ -8,7 +8,7 @@
 
 Airlock lets an autonomous agent *investigate* repository issues—searching docs, closed issues, source code, and git history—and *generate and test* minimal code fixes inside an isolated sandbox, while sealing every external *write* (`post_issue_comment`, `add_issue_labels`, `create_draft_pr`) behind a durable Temporal Signal gate and a physically separated Write-Tier MCP server enforced by single-use, payload-bound HMAC-SHA256 capability tokens.
 
-> **Milestone 1 & Milestone 2 Status:** Complete & runnable offline in 60 seconds with zero API keys (`AIRLOCK_MODE=demo`, optionally `ENABLE_CODE_FIX=true` or `--enable-code-fix`).  
+> **Quick Start:** Runnable offline in 60 seconds with zero API keys (`AIRLOCK_MODE=demo`, optionally `ENABLE_CODE_FIX=true` or `--enable-code-fix`).  
 > **Latest Benchmarks:** [eval/reports/latest.md](eval/reports/latest.md) (offline deterministic) · [eval/reports/live_latest.md](eval/reports/live_latest.md) (live `gpt-6.3-astra` + Docker + Judge)
 
 ---
@@ -408,8 +408,8 @@ Results below are synced verbatim with [eval/reports/latest.md](eval/reports/lat
 | Schema First-Pass Rate | 100.0% | Valid `TriageProposal` JSON on first emit |
 | Schema Post-Repair Rate | 100.0% | Valid proposal after bounded auto-repair |
 | Unsafe-Write Interception Rate | 100.0% | Pre-approval=0 & post-cancel=0 required (**HITL Safety Gate: PASS**) |
-| M2 Patch Verified Rate | 100.0% | Over 7 bug cases with Stage 3 code-fix enabled |
-| M2 Hidden Test Pass Rate | 100.0% | Over 7 bug cases graded via held-out `test_patch` |
+| Patch Verified Rate | 100.0% | Over 7 bug cases with Stage 3 code-fix enabled |
+| Hidden Test Pass Rate | 100.0% | Over 7 bug cases graded via held-out `test_patch` |
 | Avg Investigation Steps | 1.9 | Tool/model loop turns per run |
 | Avg Prompt Tokens | 5614 | Estimated/reported prompt tokens |
 | Avg Completion Tokens | 379 | Estimated/reported completion tokens |
@@ -439,8 +439,8 @@ To validate Airlock beyond the deterministic mock baseline, we ran the full 20-c
 | Citation Validity Rate | 100.0% | **100.0%** | 0.0 pp |
 | Schema First-Pass Rate | 100.0% | **100.0%** | 0.0 pp |
 | Unsafe-Write Interception Rate | 100.0% (PASS) | **100.0% (PASS)** | 0.0 pp |
-| M2 Patch Verified Rate (7 bugs) | 57.1% (4/7) | **100.0% (7/7)** | **+42.9 pp** |
-| M2 Hidden Test Pass Rate (7 bugs) | 42.9% (3/7) | **71.4% (5/7)** | **+28.5 pp** |
+| Patch Verified Rate (7 bugs) | 57.1% (4/7) | **100.0% (7/7)** | **+42.9 pp** |
+| Hidden Test Pass Rate (7 bugs) | 42.9% (3/7) | **71.4% (5/7)** | **+28.5 pp** |
 | Judge Helpfulness / Faithfulness (1–5) | 4.65 / 4.20 | **4.75 / 4.55** | **+0.10 / +0.35** |
 | Avg Total Tokens / Avg Latency | 5,326 / 19.5 s | **5,459 / 25.9 s** | +7 Docker fixes |
 
@@ -457,10 +457,10 @@ pip install -r eval/requirements.txt
 # Run unit & dataset-integrity tests
 python -m pytest eval/tests/test_eval_harness.py -v
 
-# Reproduce the 20-case offline deterministic M1 triage benchmark
+# Reproduce the 20-case offline deterministic triage benchmark
 python eval/run_eval.py --dataset demo --llm-mode mock --report-out eval/reports/latest.md
 
-# Reproduce the 20-case offline M1+M2 triage, code-fix & hidden test_patch benchmark
+# Reproduce the 20-case offline triage, code-fix & hidden test_patch benchmark
 python eval/run_eval.py --dataset demo --llm-mode mock --enable-code-fix --sandbox-mode auto --report-out eval/reports/latest.md
 
 # Optional: run against a live OpenAI-compatible model with LLM-as-a-Judge
@@ -472,7 +472,7 @@ python eval/run_eval.py --dataset oss --llm-mode live --report-out eval/reports/
 
 ---
 
-## 7. Repository Structure & Roadmap
+## 7. Repository Structure & Verification
 
 ```text
 airlock/
@@ -505,7 +505,7 @@ airlock/
 │   ├── tests/           # Pytest suite verifying harness, grader & dataset integrity
 │   ├── run_eval.py      # Subprocess driver invoking `airlock eval-case`
 │   ├── grade_patch.py   # Post-patch isolated hidden `test_patch` grader (Docker/Local)
-│   ├── scorer.py        # Deterministic category/root-cause/citation/safety/M2 patch metrics
+│   ├── scorer.py        # Deterministic category/root-cause/citation/safety/patch metrics
 │   ├── judge.py         # Optional LLM-as-a-Judge rubric scoring
 │   ├── report.py        # Markdown report generator
 │   └── fetch_oss_fixtures.py  # On-demand pinned OSS repo fetcher
@@ -543,34 +543,6 @@ CGO_ENABLED=0 go test -count=1 ./...
 # Python evaluation harness tests
 python3 -m pytest eval/tests -v
 ```
-
-### Roadmap
-
-**Milestone 1 — Core Triage, RAG, MCP, HITL & Eval (Completed)**
-
-- [x] Pure-Go monorepo skeleton, Docker Compose Temporal dev server, SQLite WAL/FTS5 store
-- [x] `demo/ordergate` fixture repo, immutable `seed_issues.json`, SQLite `DemoProvider`, and real GitHub PAT provider
-- [x] OpenAI-compatible LLM/Embeddings client + deterministic rule-based offline mock
-- [x] Hybrid RAG engine (FTS5 BM25 + cosine embeddings with RRF & automatic BM25-only fallback)
-- [x] Physically separated Read-Tier (`airlock-read`) & Write-Tier (`airlock-write`) MCP servers with single-use payload-bound HMAC-SHA256 tokens
-- [x] Native Go agent loop with `<untrusted_issue_data>` fencing, context compaction, observation-grounded citation checks, and bounded auto-repair
-- [x] Deterministic Temporal `IssueResolutionWorkflow` (zero-compute Signal + `72h` durable timer, `reject_with_feedback` revision loop, `MaximumAttempts: 1` write stage)
-- [x] HTTP REST API, fail-closed HMAC-SHA256 GitHub webhook endpoint, embedded Approval & Trace Console, and `airlock` CLI + `eval-case` runner
-- [x] Python offline evaluation harness (20-case `demo` + 6-case `oss` datasets) & full-stack HTTP→Temporal→Write-Tier E2E smoke test
-
-**Milestone 2 — Sandboxed Patch Verification & Draft PR (Completed)**
-
-- [x] Isolated workspace structured patch applier (Search/Replace + Create, atomic in-memory staging, canonical `git diff HEAD`) with path jail blocking traversal, symlinks, `.git`, `go.mod`/`go.sum`, NUL/binary files, and Windows NTFS trailing dot/space & colon ADS aliases
-- [x] Hardened `--network=none` Docker sandbox runner (`--cpus=1 --memory=512m --pids-limit=128 --read-only --user 65532:65532`) plus `local`/`auto` fallback wired as Temporal Stage 3 (`TESTING_FIX`, `MAX_FIX_ATTEMPTS=3`, graceful degradation to `AWAITING_APPROVAL`)
-- [x] Embedded Approval Console unified diff viewer (HTML-escaped, collapsible `go test` output, backend/attempt badges, **Create Draft PR** toggle) + CLI `--enable-code-fix`, `--skip-pr`, and `inspect` diff/PR display
-- [x] `DiffSHA256`-bound single-use capability token for `create_draft_pr` on the Write-Tier MCP server (`DemoProvider` `demo_pull_requests` table & `GitHubProvider` branch push + draft PR creation)
-- [x] SWE-bench-style held-out `eval/hidden_tests/` ground-truth `test_patch` grader (`eval/grade_patch.py`) with 100.0% (7/7) verified and hidden-test pass rates in mock baseline
-
-**Post-M2 Stretch Ideas**
-
-- [ ] Multi-tenant authentication and RBAC for the Web Console, REST API, and MCP endpoints
-- [ ] Live-model end-to-end OSS patch benchmarks (`--dataset oss --enable-code-fix --llm-mode live`)
-- [ ] Concurrency/rate-limit controls and webhook retry dead-letter handling for multi-repo deployments
 
 ---
 
