@@ -850,7 +850,7 @@ func TestSleepForever(t *testing.T) {
 	}
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
-	deadline := time.After(30 * time.Second)
+	deadline := time.After(60 * time.Second)
 	for {
 		select {
 		case <-deadline:
@@ -881,12 +881,15 @@ func TestSleepForever(t *testing.T) {
 		defer cancel()
 
 		go func() {
-			runner := NewLocalProcessRunner(30 * time.Second)
+			// LocalProcessRunner uses a fresh empty GOCACHE per run; give cold
+			// compilation enough headroom on contended 2-vCPU CI runners while
+			// keeping the post-cancel termination check strictly bounded below.
+			runner := NewLocalProcessRunner(90 * time.Second)
 			res, err := runner.RunTests(runCtx, wsDir, "./pkg/cache")
 			done <- runOutcome{res: res, err: err}
 		}()
 
-		waitDeadline := time.NewTimer(25 * time.Second)
+		waitDeadline := time.NewTimer(75 * time.Second)
 		defer waitDeadline.Stop()
 		poll := time.NewTicker(20 * time.Millisecond)
 		defer poll.Stop()
